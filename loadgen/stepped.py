@@ -15,8 +15,8 @@ import os
 import random
 import statistics
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import requests
@@ -27,8 +27,8 @@ WARMUP_RATE = 200.0
 WARMUP_DURATION_S = 10
 STEP_DURATION_S = 30
 STEP_INCREMENT = 200.0
-TRANSIENT_S = 5.0
 WINDOW_S = 20.0
+TRANSIENT_S = STEP_DURATION_S - WINDOW_S
 TIMEOUT_S = 5.0
 CONNECTIONS_PER_REPLICA = 8
 REQUESTS_PER_CONNECTION = 100
@@ -52,6 +52,12 @@ class ConnectionPool:
     def acquire(self):
         idx = self._next
         self._next = (self._next + 1) % len(self._sessions)
+        return self.acquire_at(idx)
+
+    def acquire_at(self, idx: int):
+        """Like `acquire`, but for an explicit slot -- for a caller that owns
+        slot `idx` exclusively (e.g. one dedicated thread per connection) and
+        must never share a session with a concurrent caller."""
         if self._counts[idx] >= REQUESTS_PER_CONNECTION:
             self._sessions[idx].close()
             self._sessions[idx] = self._session_factory()
@@ -213,6 +219,31 @@ def _read_phase_part(path: str) -> list[RequestResult]:
         ]
 
 
+def _connection_thread(
+    pool: "ConnectionPool",
+    conn_idx: int,
+    num_connections: int,
+    url_template: str,
+    ids: list[str],
+    worker_rate: float,
+    count: int,
+    start_time: float,
+    timeout_s: float,
+    results: list[RequestResult],
+) -> None:
+    """Every send this thread issues uses `pool`'s slot `conn_idx` exclusively --
+    no other thread ever touches that session, so urllib3 never has to open an
+    extra connection behind our backs."""
+    for seq in range(conn_idx, count, num_connections):
+        target_time = start_time + seq / worker_rate
+        sleep_for = target_time - time.time()
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+        url = url_template.format(id=random.choice(ids))
+        session = pool.acquire_at(conn_idx)
+        results.append(_do_stepped_request(session, url, timeout_s, target_time))
+
+
 def _phase_worker(
     url_template: str,
     ids: list[str],
@@ -225,22 +256,33 @@ def _phase_worker(
 ) -> None:
     pool = ConnectionPool(num_connections)
     count = max(1, int(worker_rate * duration_s))
-    results: list[RequestResult] = []
+    per_connection_results: list[list[RequestResult]] = [[] for _ in range(num_connections)]
 
-    with ThreadPoolExecutor(max_workers=max(4, int(worker_rate / 5) + 1)) as executor:
-        futures = []
-        for seq in range(count):
-            target_time = start_time + seq / worker_rate
-            sleep_for = target_time - time.time()
-            if sleep_for > 0:
-                time.sleep(sleep_for)
-            url = url_template.format(id=random.choice(ids))
-            session = pool.acquire()
-            futures.append(executor.submit(_do_stepped_request, session, url, timeout_s, target_time))
-        for future in futures:
-            results.append(future.result())
+    threads = [
+        threading.Thread(
+            target=_connection_thread,
+            args=(
+                pool,
+                conn_idx,
+                num_connections,
+                url_template,
+                ids,
+                worker_rate,
+                count,
+                start_time,
+                timeout_s,
+                per_connection_results[conn_idx],
+            ),
+        )
+        for conn_idx in range(num_connections)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
 
     pool.close()
+    results = [r for bucket in per_connection_results for r in bucket]
     _write_phase_part(out_path, results)
 
 
