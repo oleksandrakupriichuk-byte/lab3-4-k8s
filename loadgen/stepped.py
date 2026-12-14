@@ -25,11 +25,51 @@ from analysis.compute_metrics import _percentile
 
 WARMUP_RATE = 200.0
 WARMUP_DURATION_S = 10
-STEP_DURATION_S = 20
+STEP_DURATION_S = 30
 STEP_INCREMENT = 200.0
 TRANSIENT_S = 5.0
-WINDOW_S = 15.0
+WINDOW_S = 20.0
 TIMEOUT_S = 5.0
+CONNECTIONS_PER_REPLICA = 8
+REQUESTS_PER_CONNECTION = 100
+
+
+class ConnectionPool:
+    """A fixed set of persistent connections, cycled round-robin.
+
+    Each connection (a `requests.Session` by default) is reused for
+    `REQUESTS_PER_CONNECTION` requests, then closed and replaced by a fresh
+    one from `session_factory` -- modeling 8*R long-lived client connections
+    rather than a fresh TCP connection per request.
+    """
+
+    def __init__(self, num_connections: int, session_factory=None) -> None:
+        self._session_factory = session_factory or _make_http_session
+        self._sessions = [self._session_factory() for _ in range(num_connections)]
+        self._counts = [0] * num_connections
+        self._next = 0
+
+    def acquire(self):
+        idx = self._next
+        self._next = (self._next + 1) % len(self._sessions)
+        if self._counts[idx] >= REQUESTS_PER_CONNECTION:
+            self._sessions[idx].close()
+            self._sessions[idx] = self._session_factory()
+            self._counts[idx] = 0
+        self._counts[idx] += 1
+        return self._sessions[idx]
+
+    def close(self) -> None:
+        for session in self._sessions:
+            session.close()
+
+
+def _make_http_session() -> requests.Session:
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=1)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 @dataclass
@@ -181,12 +221,13 @@ def _phase_worker(
     start_time: float,
     timeout_s: float,
     out_path: str,
+    num_connections: int,
 ) -> None:
-    session = requests.Session()
+    pool = ConnectionPool(num_connections)
     count = max(1, int(worker_rate * duration_s))
     results: list[RequestResult] = []
 
-    with ThreadPoolExecutor(max_workers=max(4, int(worker_rate / 5) + 1)) as pool:
+    with ThreadPoolExecutor(max_workers=max(4, int(worker_rate / 5) + 1)) as executor:
         futures = []
         for seq in range(count):
             target_time = start_time + seq / worker_rate
@@ -194,10 +235,12 @@ def _phase_worker(
             if sleep_for > 0:
                 time.sleep(sleep_for)
             url = url_template.format(id=random.choice(ids))
-            futures.append(pool.submit(_do_stepped_request, session, url, timeout_s, target_time))
+            session = pool.acquire()
+            futures.append(executor.submit(_do_stepped_request, session, url, timeout_s, target_time))
         for future in futures:
             results.append(future.result())
 
+    pool.close()
     _write_phase_part(out_path, results)
 
 
@@ -208,16 +251,28 @@ def run_phase(
     duration_s: float,
     start_time: float,
     timeout_s: float = 5.0,
+    num_connections: int = CONNECTIONS_PER_REPLICA,
 ) -> list[RequestResult]:
-    num_workers = os.cpu_count() or 1
+    num_workers = min(os.cpu_count() or 1, num_connections)
     worker_rate = rate / num_workers
+    base, extra = divmod(num_connections, num_workers)
+    connections_per_worker = [base + (1 if i < extra else 0) for i in range(num_workers)]
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         part_paths = [os.path.join(tmp_dir, f"part{i}.csv") for i in range(num_workers)]
         processes = [
             mp.Process(
                 target=_phase_worker,
-                args=(url_template, ids, worker_rate, duration_s, start_time, timeout_s, part_paths[i]),
+                args=(
+                    url_template,
+                    ids,
+                    worker_rate,
+                    duration_s,
+                    start_time,
+                    timeout_s,
+                    part_paths[i],
+                    connections_per_worker[i],
+                ),
             )
             for i in range(num_workers)
         ]
@@ -244,11 +299,39 @@ def _append_summaries(out_path: str, summaries: list[SecondSummary], elapsed_s: 
             writer.writerow(row)
 
 
-def run_stepped(url_template: str, ids: list[str], out_path: str, g_limit: float | None) -> None:
+def run_stepped(
+    url_template: str,
+    ids: list[str],
+    out_path: str,
+    g_limit: float | None,
+    num_connections: int = CONNECTIONS_PER_REPLICA,
+    profile: list[tuple[float, float]] | None = None,
+) -> None:
     start_time = time.time() + 1.0
     elapsed = 0
 
-    rows = run_phase(url_template, ids, WARMUP_RATE, WARMUP_DURATION_S, start_time, timeout_s=TIMEOUT_S)
+    if profile is not None:
+        write_header = True
+        for duration_s, rate in profile:
+            phase_start = start_time + elapsed
+            rows = run_phase(
+                url_template, ids, rate, duration_s, phase_start, timeout_s=TIMEOUT_S, num_connections=num_connections
+            )
+            summaries = aggregate_phase(rows, phase_start, duration_s, rate, timeout_s=TIMEOUT_S)
+            _append_summaries(out_path, summaries, elapsed, write_header=write_header)
+            write_header = False
+            elapsed += len(summaries)
+        return
+
+    rows = run_phase(
+        url_template,
+        ids,
+        WARMUP_RATE,
+        WARMUP_DURATION_S,
+        start_time,
+        timeout_s=TIMEOUT_S,
+        num_connections=num_connections,
+    )
     summaries = aggregate_phase(rows, start_time, WARMUP_DURATION_S, WARMUP_RATE, timeout_s=TIMEOUT_S)
     _append_summaries(out_path, summaries, elapsed, write_header=True)
     # Advance by however many seconds were actually written, not the nominal
@@ -263,7 +346,15 @@ def run_stepped(url_template: str, ids: list[str], out_path: str, g_limit: float
     while True:
         target_rate = WARMUP_RATE + STEP_INCREMENT * step_index
         phase_start = start_time + elapsed
-        rows = run_phase(url_template, ids, target_rate, STEP_DURATION_S, phase_start, timeout_s=TIMEOUT_S)
+        rows = run_phase(
+            url_template,
+            ids,
+            target_rate,
+            STEP_DURATION_S,
+            phase_start,
+            timeout_s=TIMEOUT_S,
+            num_connections=num_connections,
+        )
         summaries = aggregate_phase(rows, phase_start, STEP_DURATION_S, target_rate, timeout_s=TIMEOUT_S)
         _append_summaries(out_path, summaries, elapsed, write_header=False)
         elapsed += len(summaries)
@@ -275,18 +366,36 @@ def run_stepped(url_template: str, ids: list[str], out_path: str, g_limit: float
             return
 
 
+def _parse_profile(spec: str) -> list[tuple[float, float]]:
+    """Parse "dur:rate,dur:rate,..." into a list of (duration_s, rate)."""
+    segments = []
+    for part in spec.split(","):
+        duration_str, rate_str = part.split(":")
+        segments.append((float(duration_str), float(rate_str)))
+    return segments
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stepped-load profile generator")
     parser.add_argument("--url-template", required=True)
     parser.add_argument("--ids-file", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--g-limit", type=float, default=None)
+    parser.add_argument("--num-connections", type=int, default=CONNECTIONS_PER_REPLICA)
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help='Comma-separated "duration_s:rate" segments, e.g. "30:100,60:300,90:100". '
+        "When given, drives exactly this sequence instead of the warmup+incrementing-steps profile.",
+    )
     args = parser.parse_args()
 
     with open(args.ids_file) as fh:
         ids = [line.strip() for line in fh if line.strip()]
 
-    run_stepped(args.url_template, ids, args.out, args.g_limit)
+    profile = _parse_profile(args.profile) if args.profile else None
+    run_stepped(args.url_template, ids, args.out, args.g_limit, args.num_connections, profile)
 
 
 if __name__ == "__main__":
