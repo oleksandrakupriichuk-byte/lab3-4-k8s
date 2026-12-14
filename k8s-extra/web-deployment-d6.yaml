@@ -1,7 +1,10 @@
 # Additional requirement Д6: a 15s startup delay (STARTUP_DELAY_S=15) plus a
-# startupProbe sized to not mark the pod ready before the delay elapses
-# (periodSeconds*failureThreshold=20s > 15s). This is a standalone variant of
-# k8s/web-deployment.yaml, applied only for this task's own measurement --
+# startupProbe sized to not mark the pod ready before the delay elapses.
+# periodSeconds*failureThreshold=30s gives a 15s margin over the 15s delay
+# itself (an earlier 20s budget was measured to leave only ~1s of margin
+# against the container's own real start-to-ready time, risking a false
+# restart under load -- see the final review). This is a standalone variant
+# of k8s/web-deployment.yaml, applied only for this task's own measurement --
 # the main manifest's STARTUP_DELAY_S default (0) is untouched so every
 # earlier task's `scripts/deploy.sh` keeps its existing behavior.
 apiVersion: apps/v1
@@ -75,7 +78,7 @@ spec:
               path: /healthz
               port: 8000
             periodSeconds: 5
-            failureThreshold: 4
+            failureThreshold: 6
           readinessProbe:
             httpGet:
               path: /healthz
