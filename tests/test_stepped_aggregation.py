@@ -74,3 +74,11 @@ def test_should_stop_resets_counter_on_a_healthy_step():
 def test_should_stop_at_generator_ceiling():
     stop, n = should_stop(step_avg_achieved=5000, target_rate=5000, g_limit=4800, consecutive_below=0)
     assert stop is True
+
+
+def test_aggregate_phase_accepts_a_float_duration():
+    # A spike profile's segments are parsed as floats ("30:100" -> 30.0);
+    # aggregate_phase must not crash building its per-second buckets.
+    rows = [RequestResult(scheduled_ts=0.2, done_ts=0.3, status_code=200, error="")]
+    summaries = aggregate_phase(rows, phase_start=0.0, duration_s=30.0, target_rate=1.0)
+    assert len(summaries) == 30

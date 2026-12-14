@@ -106,7 +106,7 @@ def aggregate_phase(
     # (queueing under overload). Size the bucket range to cover every actual
     # completion instead of silently discarding the stragglers.
     max_done_second = max((int(r.done_ts - phase_start) for r in rows), default=-1)
-    span = max(duration_s, max_done_second + 1)
+    span = int(max(duration_s, max_done_second + 1))
 
     sent_buckets: list[list[RequestResult]] = [[] for _ in range(span)]
     done_buckets: list[list[RequestResult]] = [[] for _ in range(span)]
