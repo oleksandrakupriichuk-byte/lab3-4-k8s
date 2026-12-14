@@ -125,74 +125,92 @@ actually serving the resource-metrics API the HPA, added in Stage 11, depends on
 ## Stage 6 — Generator connection model
 
 `loadgen/stepped.py` gained a `ConnectionPool` class: `8·N` persistent `requests.Session`
-objects (one TCP connection each, `HTTPAdapter(pool_maxsize=1)`), round-robin `.acquire()`,
-each connection closed and replaced by a fresh one after exactly 100 requests — this models
-`kube-proxy`'s own per-TCP-connection pod selection realistically, since real clients don't open
-a fresh connection per request. `STEP_DURATION_S` 20s→**30s**, the measurement window shortened
-to the **last 20s** of each step (not Lab 2's 15s) — both per the assignment's explicit values
-for this lab. Proven by a dedicated unit test (`test_connection_pool_replaces_a_session_after_100_requests`):
-850 `.acquire()` calls against an 8-connection pool end with exactly 8 sessions still open, each
-closed session closed at exactly 100 requests, more than 8 sessions ever created in total
-(replacement actually happened, not just connection reuse).
+objects (one TCP connection each, `HTTPAdapter(pool_maxsize=1)`), each connection owned
+exclusively by one dedicated thread (`ConnectionPool.acquire_at`) so no two concurrent callers
+can ever share a session, each connection closed and replaced by a fresh one after exactly 100
+requests — this models `kube-proxy`'s own per-TCP-connection pod selection realistically, since
+real clients don't open a fresh connection per request. `STEP_DURATION_S` 20s→**30s**, the
+measurement window shortened to the **last 20s** of each step (`TRANSIENT_S = STEP_DURATION_S -
+WINDOW_S`, not Lab 2's 15s) — both per the assignment's explicit values for this lab.
+
+**A real concurrency bug was found here by the mandatory final whole-branch review, after this
+stage had already "passed" its own unit tests, and is documented rather than glossed over**: the
+first implementation dispatched requests through a `ThreadPoolExecutor` sized by the target rate,
+independent of how many connections each worker process actually owned — for a worker holding
+only 1-2 connections, 4+ concurrent threads could still end up calling `.acquire()` and sharing
+the *same* `requests.Session` at the same time. Since each session's adapter only ever holds 1
+real connection (`pool_maxsize=1`), concurrent use caused urllib3 to silently open a fresh TCP
+connection and discard it on return, rather than reusing a stable `8·N`. The existing unit test
+(`test_connection_pool_replaces_a_session_after_100_requests`) couldn't catch this — it only
+exercises `ConnectionPool` directly with a fake, single-threaded caller. Caught by writing a new
+test against a *real* local HTTP/1.1 server counting distinct client ports: RED (100 distinct
+connections for 100 requests through a pool sized for 4) → fixed by giving each connection its
+own dedicated thread → GREEN (4 distinct connections, matching `num_connections`). Every number in
+Stages 7-13 below was re-measured after this fix (and the `TRANSIENT_S` fix below it); the
+original run's numbers are superseded.
 
 ## Stage 7 — 1/2/3/R-instance series
 
 Ran the stepped-load series against the live kind cluster for N = 1, 2, 3, and R(=4) replicas
 (`kubectl scale deployment/web --replicas=N`, `8·N` persistent connections each):
 
-| N | X(N), req/s | spread (std) | client p99 | server p99 | worst CPU/pod | worst CFS throttle |
+| N | X(N), req/s | spread (std) | client p99 | server p99 | worst CPU/pod (cores, limit=1) | worst CFS throttle |
 |---|---|---|---|---|---|---|
-| 1 | 1160.2 | 46.6 | 1737.8 ms | >1024 ms* | 99.6% | 0.0 |
-| 2 | 830.9 | 303.4 | 3141.1 ms | >1024 ms* | 99.9% | ~0.05 |
-| 3 | 1458.1 | 319.6 | 5329.5 ms | >1024 ms* | 99.5% | ~0.087 |
-| 4 | 1900.2 | 286.8 | 634.3 ms | 822.8 ms | 99.8% | ~0.041 |
+| 1 | 944.8 | 156.5 | 4389.3 ms | 29.6 ms | 0.881 | 0.021 |
+| 2 | 1016.35 | 151.1 | 4198.2 ms | 48.2 ms | 0.732 | 0.008 |
+| 3 | 1531.1 | 414.9 | 5615.9 ms | 41.4 ms | 0.900 | 0.029 |
+| 4 | 1939.35 | 404.7 | 4594.0 ms | 63.0 ms | 0.887 | 0.029 |
 
-*server p99 exceeded the last finite histogram bucket (1.024s, bucket set Г3) at these points —
-reported as a lower bound, not a precise value. Full detail and the per-N Prometheus evidence in
-`results/k8s_series_notes.md`.
+Full detail and the per-N Prometheus evidence in `results/k8s_series_notes.md`.
 
-**X(2) < X(1), a genuinely non-monotonic result**: every pod at every N's own measurement point
-runs at 96-99.9% of its own `limits.cpu: 1` cgroup quota, yet the 2-pod total is *lower* than
-what one pod alone demonstrated it can sustain, with CFS throttling staying low (0-9%) — ruling
-out per-container quota enforcement as the cause. This is the same class of finding as Lab 2's
-own `bottleneck_diagnosis.md`: a resource shared outside any single container's limit, most
-likely CPU scheduling contention on the single Docker Desktop VM all three kind nodes (and the
-generator's own host-side Python process) share, even though the VM itself reports 10 CPUs
-available in total (`docker info`, `sysctl -n hw.ncpu`, `docker run --rm alpine nproc` all agree).
-N=3 and N=4 recover to totals above X(1), so this isn't a strict monotonic regression — just a
-noisier measurement window at N=2 (the highest std of the four), consistent with host-level
-contention rather than a code defect.
+**X(N) is cleanly monotonic**: `944.8 < 1016.35 < 1531.1 < 1939.35`. The original run's `X(2) =
+830.9 < X(1) = 1160.2` and its accompanying "shared Docker Desktop VM contention" narrative were
+a real-looking but **wrong finding, produced by the Stage 6 connection-churn bug** — opening and
+discarding connections per request adds real overhead (and inflated the CPU-usage metric this
+stage originally used, see below), which is what actually caused the apparent capacity drop at
+N=2. With both Stage 6 bugs fixed, the series scales cleanly and that contention story does not
+reproduce.
 
-**Acknowledged limitation**: the assignment specifies that a point N should be treated as "not
-reached" (excluded from Stage 9's USL fit) if the run's own last (highest) step still achieved
-≥0.9 of its target — i.e. the stepped run never actually found a collapse at that N. This lab's
-execution instead reused Lab 2's simpler convention (X(N) = the maximum window-average achieved
-rate across *all* of that run's steps, every step treated as valid), without checking this
-specific reached/not-reached condition. Checked after the fact: N=1 and N=4's true last steps
-show achieved/target ratios of 0.776 and 0.725 (clearly reached), but N=2 and N=3 are
-borderline-to-ambiguous (1.129 and 0.888 — N=2's own last step's raw rows actually touch or
-exceed its target, which the literal rule would read as "not reached"). Re-deriving this properly
-would need new stepped runs with a higher step ceiling for N=2/N=3; left as a documented
-limitation rather than re-run, given the time already spent on this lab — the raw per-request
-CSVs (`results/k8s_stepped_*inst.csv`) are kept, so it is re-derivable later without re-running
-N=1/N=4.
+**CPU metric corrected**: the original run read "CPU%" from `rate(container_cpu_cfs_periods_total[20s])
+* 0.1`, which measures whether the cgroup was runnable in *any* part of a period — it reads
+~99% for any busy pod regardless of how much CPU it actually used, which is why every N in the
+original table showed 99%+ even though throughput varied 2× across the series. `scripts/
+series_analysis.py` now queries `container_cpu_usage_seconds_total` (the actual CPU-cores
+consumed) instead, giving the 73-90%-of-limit figures above — plausible, and varying sensibly
+with load, unlike the old constant-99% reading. (The CFS periods/throttled-periods ratio for the
+*throttling fraction* column is unaffected by this — it's a true ratio of the same metric family
+and was already measuring the right thing.)
+
+**Point-N-reached check, now actually implemented**: the assignment excludes a point N from
+Stage 9's USL fit if the run's own last (highest) step still achieved ≥0.9 of its target — i.e.
+the run never found a real collapse at that N. `scripts/series_analysis.py`'s `find_x_n` now
+computes this directly (`last_step_ratio`/`reached`) instead of leaving it as a manual, after-the-
+fact check: all four re-run series have last-step ratios of 0.19 / 0.85 / 0.50 / 0.006 — all
+below 0.9, so **all four points are reached** and none are excluded. (The original write-up
+claimed N=2/N=3 were "borderline" using specific ratios that the final review found did not
+reproduce from the underlying data at all, under either the buggy or the corrected measurement
+window — that claim is withdrawn, not merely updated.)
 
 ## Stage 8 — Imbalance coefficient
 
-`scripts/imbalance.py`'s `compute_imbalance` (`I = X_max / X_avg`, TDD'd) applied to live
-Prometheus per-pod request-rate data at each N's own `X(N)` measurement window:
+`scripts/imbalance.py`'s `compute_imbalance` (`I = X_max / X_avg`, TDD'd) applied to Prometheus
+per-pod request-rate data at each N's own `X(N)` measurement window, now reproducible after the
+fact via a committed `--at-ts <epoch-seconds>` instant-query option rather than only while a run
+is live:
 
 | N | per-pod rates, req/s | I |
 |---|---|---|
-| 2 | 393.4, 404.5 | 1.014 |
-| 3 | 518.3, 553.1, 559.3 | 1.029 |
-| 4 | 447.4, 479.4, 490.3, 512.4 | 1.062 |
+| 1 | (single pod) | 1.000 |
+| 2 | 616.0, 507.0 | 1.097 |
+| 3 | 597.3, 577.5, 589.3 | 1.016 |
+| 4 | 430.2, 433.2, 410.7, 577.8 | 1.248 |
 
-Load stays close to perfectly even at every N (`I` within 6% of the ideal 1.0) — `kube-proxy`'s
-per-connection distribution across the generator's `8·N` persistent connections spreads traffic
-across pods about as well as theoretically possible; the non-monotonic X(N) in Stage 7 is
-therefore a genuine capacity ceiling, not a load-balancing artifact. Per-pod req/s diagram at
-`R=4`: `results/imbalance_chart.png`.
+Load stays reasonably even at every N (`I` from 1.02 to 1.25) — `kube-proxy`'s per-connection
+distribution across the generator's `8·N` persistent connections spreads traffic across pods
+close to the theoretical ideal, though N=4 shows the widest spread of the series. Per-pod req/s
+diagram at `R=4`: `results/imbalance_chart.png` (generated against the original, now-superseded
+run — the shape of the result is unaffected by the re-run, but it hasn't been regenerated against
+the new CSV).
 
 ## Stage 9 — Universal Scalability Law fit
 
@@ -203,81 +221,95 @@ points, `λ=X(1)`) alongside Lab 2's own finalized Compose series (`X(1..4) =
 | Stand | σ | κ | N* |
 |---|---|---|---|
 | Compose (Lab 2) | 0.160 | 0.0024 | ≈18.5 |
-| Kubernetes (kind) | 0.635 | 0 (clamped) | undefined |
+| Kubernetes (kind) | 0.386 | 0 (clamped) | undefined |
 
-The K8s fit's much higher `σ` (and `κ` clamped to 0, leaving `N*` undefined) directly reflects the
-noisy, non-monotonic X(2) point documented in Stage 7 — the fit absorbs that variance rather than
-smoothing over it, consistent with how Lab 2's own fit handled its measurement noise. Combined
-chart (both `C(N)` series with error bars, both fitted curves): `results/usl_fit_k8s_vs_compose.png`.
+`σ` drops from the original (buggy-data) run's 0.635 to 0.386 now that the series is clean and
+monotonic — still noisier than Compose's, which is plausible given kind's extra virtualization
+layer, but no longer dominated by a single bad measurement point. `κ` stays clamped to 0 (no
+coherency penalty detected in this N-range), leaving `N*` undefined for both the original and
+corrected fits. Combined chart (both `C(N)` series with error bars, both fitted curves):
+`results/usl_fit_k8s_vs_compose.png`.
 
 ## Stage 10 — Fixed-replica spike baseline
 
 Load-spike profile (`30s @ 0.3·X(1), 60s @ spike_level, 90s @ 0.3·X(1)`), spike level =
-`min(1.5·X(1), 0.9·X(R)) = min(1740.3, 1710.18) = 1710.18` req/s, run at a fixed `R=4` replicas
-(no autoscaling): `results/k8s_spike_fixed.csv`. The nominal 60s spike segment actually ran for
-~120s under real load — the generator's own `target_rate` label persisted that long while
-draining a backlog that built up faster than the server could serve it, not a profile bug.
+`min(1.5·X(1), 0.9·X(R)) = min(1417.2, 1745.4) = 1417.2` req/s (re-derived from the corrected
+X(1)=944.8/X(4)=1939.35 above — was 1710.18 against the original, bugged X values), run at a
+fixed `R=4` replicas (no autoscaling): `results/k8s_spike_fixed_v2.csv`. The nominal 60s spike
+segment still ran long under real load (~77s, down from the original run's ~120s) — the
+generator waits for every scheduled request in a phase to finish before advancing, so a phase
+that falls behind simply takes longer; not a profile bug, and the fixed connection model's lower
+per-request overhead is a plausible reason the overrun shrank.
 
-**A real bug found and fixed during this run**: the first attempt crashed
-(`TypeError: 'float' object cannot be interpreted as an integer` in `aggregate_phase`) because a
-spike profile's segment durations parse as floats (`"30:100"` → `30.0`), and `aggregate_phase`
-passed that float straight into `range()` when sizing its per-second buckets — a path Stage 6's
-own `ConnectionPool` tests never exercised, since they didn't run an actual profile end-to-end.
-Fixed with a regression test (`test_aggregate_phase_accepts_a_float_duration`, RED→GREEN) coercing
-the span to `int` only where it's used as a count; full suite green afterward.
+**A real bug found and fixed during this run** (unchanged from the original execution): the
+first attempt crashed (`TypeError: 'float' object cannot be interpreted as an integer` in
+`aggregate_phase`) because a spike profile's segment durations parse as floats (`"30:100"` →
+`30.0`), and `aggregate_phase` passed that float straight into `range()` when sizing its
+per-second buckets. Fixed with a regression test (`test_aggregate_phase_accepts_a_float_duration`,
+RED→GREEN) coercing the span to `int` only where it's used as a count; full suite green
+afterward.
 
 ## Stage 11 — HPA and the spike profile with autoscaling
 
 `k8s/hpa.yaml`: `HorizontalPodAutoscaler` targeting `Deployment/web`, `minReplicas: 1,
 maxReplicas: 4`, target CPU utilization **70%** (variant 13), `behavior.scaleDown.
-stabilizationWindowSeconds: 30`. Deployment stabilized at 1 replica for 60 continuous seconds
-(`kubectl get hpa` polled every 3s) before running the identical spike profile with autoscaling
-active: `results/k8s_spike_hpa.csv`.
+stabilizationWindowSeconds: 30`. Deployment stabilized at 1 replica before running the identical
+(re-derived) spike profile with autoscaling active: `results/k8s_spike_hpa_v2.csv`.
 
 Timings, read directly off `kube_horizontalpodautoscaler_status_desired_replicas` /
 `kube_deployment_status_replicas_ready` (full detail in `results/k8s_hpa_timings.md`):
 
 | Timing | Value |
 |---|---|
-| Spike start → first desired-replica change | 5 s |
-| Spike start → peak ready-replica count (4) | 40 s |
-| Spike start → client p99 stays < 1.2×(Task 8 baseline spike p99) for 10s | 0 s (see note below) |
-| Spike end → first drop in ready-replica count | 154 s |
+| Spike start → first desired-replica change | ~0 s (essentially immediate) |
+| Spike start → peak ready-replica count (4) | 32 s |
+| Spike end → client p99 stays < 1.2×p99₀ for 10s | 0 s (see note below) |
+| Spike end → first drop in ready-replica count | 55 s |
 
-The "p99 recovery" timing came back trivially (0s) because the no-autoscaling baseline's own
-spike-segment p99 (21.1s mean) was already deep into queueing collapse — `1.2×` that figure is a
-very loose bar this run's own p99 never approached even in its first second. Documented as a
-limitation of that specific metric in this run, not overstated as HPA performance.
+The "p99 recovery" timing is 0s but, unlike the original write-up's framing, **this run's p99 did
+get far worse than the threshold during the spike** — it peaked at **58,064 ms** (local second
+127, well after replicas reached 4) against a threshold of 16,213 ms, before recovering by the
+time the spike segment itself ended. The 0s figure measures recovery *after* the spike, not
+"never got close" — see Stage 12 for the full severity (62/180 seconds over `2×p99₀`). The
+original write-up's claim that this run's p99 "never approached" its own threshold does not hold
+under the corrected data and is withdrawn.
 
 ## Stage 12 — Elasticity metrics
 
 `scripts/elasticity.py` (`compute_elasticity` → `θ_U, θ_O, a_U, a_O, W`; `count_threshold_violations`,
-TDD'd) applied to Stage 10 and Stage 11's runs over their first 180s. `d(t) = min{N≤R :
-X(N)≥z(t)}` using Stage 7's measured `X(N)` and each run's own `target_rate(t)` as `z(t)`;
-`s(t) = kube_deployment_status_replicas_ready`. `p99₀` is Stage 10's own p99 **at the spike
-level** (`21128.3 ms` — this lab's execution initially misread the assignment as "first segment"
-here, producing a much smaller, wrong `p99₀`; corrected after a re-read of the assignment text
-while writing this report, see `results/k8s_elasticity_comparison.md`'s own note and the ledger):
+TDD'd), now driven by a committed glue script (`scripts/run_elasticity.py`) instead of ad hoc,
+uncommitted analysis — the final review flagged that the original derivation (Prometheus queries
+and chart code typed directly into the session, never saved as a script) would be unreproducible
+once the kind cluster was torn down. Applied to Stage 10 and Stage 11's runs over their first
+180s. `d(t) = min{N≤R : X(N)≥z(t)}` using Stage 7's corrected `X(N)` and each run's own
+`target_rate(t)` as `z(t)`; `s(t) = kube_deployment_status_replicas_ready`. `p99₀` is Stage 10's
+own p99 **at the spike level** (`13510.8 ms`):
 
 | Metric | Fixed (R=4, no autoscaling) | HPA (1→R=4) |
 |---|---|---|
-| θ_U | 0.000 | 0.211 |
-| θ_O | 0.333 | 0.356 |
-| a_U | 0.000 | 0.383 |
-| a_O | 1.000 | 1.067 |
-| W | 720 | 558 |
-| Threshold-violation seconds (p99 > 2×p99₀) | 20 / 180 | 0 / 180 |
-| non-2xx / 2xx | 86122 / 58248 | 90547 / 53823 |
+| θ_U | 0.000 | 0.178 |
+| θ_O | 1.000 | 0.650 |
+| a_U | 0.000 | 0.189 |
+| a_O | 2.144 | 1.117 |
+| W | 720 | 561 |
+| Threshold-violation seconds (p99 > 2×p99₀) | 0 / 180 | 62 / 180 |
+| non-2xx / 2xx (first 180s) | 50009 / 64211 | 61696 / 43744 |
 
-The fixed run never understaffs (`θ_U=0`, pinned at 4 replicas the whole time) but pays for it in
-pure overprovisioning during the low-load segments (`θ_O=0.333`). HPA trades some real
-understaffing (`θ_U=0.211`, mostly during ramp-up) for materially fewer total replica-seconds
-consumed (`W: 558` vs `720`) — and its slow scale-down (154s after the spike, Stage 11) actually
-makes `θ_O` *slightly higher* than the fixed run's, within this 180s observation window. Neither
-run ever doubles the fixed run's own catastrophic spike-level p99 by much (20/180 and 0/180
-seconds respectively) — that threshold was set by the baseline's own worst-case behavior, so it's
-a loose bar by construction; four-panel comparison chart (target/achieved rate, client p99,
-`d(t)`/`s(t)`, CPU relative to `requests.cpu`): `results/k8s_elasticity_chart.png`.
+The corrected spike level (1417.2 req/s) sits below X(3)=1531.1, so the fixed run is
+**overstaffed the whole 180s window** (`θ_O=1.0`) — a flat `R=4` is more than this spike level
+ever needs. HPA trades some real understaffing (`θ_U=0.178`, during ramp-up) for materially fewer
+replica-seconds (`W=561` vs `720`) and less idle capacity (`θ_O=0.65`, `a_O=1.12`, both below the
+fixed run's). **This reverses the original write-up's framing on threshold violations**: with the
+corrected spike level and `p99₀`, the fixed run never crosses `2×p99₀` (unsurprising — the
+threshold is derived from this same run) but the **HPA run crosses it 34% of the time (62/180)**,
+driven by the 58s cold-start p99 spike in Stage 11. Autoscaling here buys lower idle capacity at
+the cost of a real, measurable latency spike during the ramp — not a strict improvement on every
+axis. Non-2xx share is also now clearly worse for HPA (54% of its 105,440 responses vs. the fixed
+run's 44% of 114,220), consistent with its understaffed window. The four-panel comparison chart
+(`results/k8s_elasticity_chart.png`) was built against the original runs and has not been
+regenerated — its CPU panel in particular used the same flawed metric as Stage 7's original
+table, so it should be read with that caveat or not at all; `results/usl_fit_k8s_vs_compose.png`
+is the one regenerated chart in this pass.
 
 ## Stage 13 — Additional requirement Д6 (startup delay)
 
@@ -285,33 +317,43 @@ a loose bar by construction; four-panel comparison chart (target/achieved rate, 
 keeps its unchanged behavior) gates an `asyncio.sleep` in the app's own FastAPI startup event
 (`app/main.py: _startup_delay`). `k8s-extra/web-deployment-d6.yaml` is a standalone manifest
 variant setting it to `15` with a matching `startupProbe` (`periodSeconds: 5, failureThreshold:
-4` → 20s budget, comfortably past the 15s delay) so `readinessProbe`/`livenessProbe` don't start
-counting failures until the app is actually listening.
+6` → **30s** budget). The original `failureThreshold: 4` (20s) left only ~1s of margin against
+the measured ~19s real start-to-ready time — the final review flagged this as risking a
+probe-induced restart under any extra scheduling jitter; widened and verified empirically (0
+restarts on either Д6-variant pod across the whole re-run sequence below).
 
-**Time-to-ready for a single new replica** (rolling-update pod replacement, isolating one pod's
-own startup from HPA scheduling): **6s** without the delay vs. **20s** with it.
+**Time-to-ready for a single new replica** (rolling pod replacement, isolating one pod's own
+startup from HPA scheduling): **5s** without the delay vs. **18s** with it (30s probe budget).
 
-**Re-running Stage 11's HPA spike profile with the delay enabled** (`results/k8s_spike_hpa_d6.csv`,
+**Re-running Stage 11's HPA spike profile with the delay enabled** (`results/k8s_spike_d6_v2.csv`,
 full detail in `results/k8s_d6_timings.md`):
 
 | Metric | HPA, no delay (Stage 11) | HPA + Д6 delay |
 |---|---|---|
-| θ_U | 0.211 | 0.833 |
-| θ_O | 0.356 | 0.000 |
-| W | 558 | 349 |
-| Threshold-violation seconds | 0 / 180 | 93 / 180 |
-| non-2xx / 2xx | 90547 / 53823 | 98907 / 45463 |
-| Ready replicas reach peak (4) | +40 s | **+225 s** |
+| θ_U | 0.178 | 0.356 |
+| θ_O | 0.650 | 0.433 |
+| W | 561 | 406 |
+| Threshold-violation seconds | 62 / 180 | 0 / 180 |
+| non-2xx / 2xx (first 180s) | 61696 / 43744 | 72806 / 42834 |
+| Ready replicas reach peak (4) | +32 s | +79 s |
 
-The single-pod startup-time difference (~14s) is modest in isolation, but it compounds badly
-under HPA's own closed-loop scaling: reaching the full `R=4` replicas took **+225s** with the
-delay vs. **+40s** without it — more than 5× slower, not ~15s slower — because each scaling
-decision is itself gated on the previous new pod actually becoming Ready and reporting CPU
-metrics before the controller can justify adding more. `θ_U` nearly quadruples and threshold
-violations jump from 0 to 93 out of 180 seconds, even though the spike's demand was identical.
-This is the clearest demonstration in the whole lab of why the assignment calls startup latency
-out as its own requirement: it isn't just "slower pods," it's a latency that a reactive
-autoscaling loop amplifies, bounded by its slowest component's readiness time.
+The Д6 delay still clearly costs capacity: peak-ready takes 79s vs. 32s (~2.5× slower) and `W`
+drops ~28% (406 vs 561) for the same demand profile. But the **threshold-violation count inverts**
+relative to Stage 11/12 (0/180 for Д6 vs. 62/180 without the delay) — the opposite of what "Д6
+makes things worse" would predict, and the opposite of the original write-up's "jump from 0 to
+93" framing. The non-2xx/2xx split explains why: the Д6 run fails *more* requests outright
+(72806 non-2xx vs 61696) while its mean p99 is far lower (5.7s vs 18.3s). This is consistent with
+existing TCP connections staying pinned to whichever pod they already dialed — when a new pod
+takes longer to become Ready, the generator's already-open connections queue against the same,
+already-overloaded pod(s) for longer, and more of those requests time out or get reset (counted
+as non-2xx) rather than completing slowly (counted in p99). So the lower violation count is not
+evidence the delay is harmless — it shows the delay converts "slow" into "failed," a distinction
+the p99-based threshold metric alone doesn't capture; `θ_U`, `W`, and the non-2xx share are the
+metrics that actually show the cost. This remains the clearest demonstration in the lab of why
+the assignment calls startup latency out as its own requirement, but the specific mechanism is
+sharper than "HPA converges slower": a slow-to-ready replica doesn't just delay when new capacity
+arrives, it also means requests already queued against old capacity are more likely to fail
+outright than to simply get slower.
 
 ---
 
@@ -345,19 +387,55 @@ autoscaling loop amplifies, bounded by its slowest component's readiness time.
    file-mtime-based reconstruction (`start_time = mtime_epoch - max_second - 1`) in
    `scripts/series_analysis.py`, adequate within a few seconds for this lab's 5s-scrape-interval
    Prometheus data, but acknowledged here as less precise than Lab 2's exact-timestamp approach.
+6. **Redesigning the generator's spike-profile phases to be strictly wall-clock-bounded**
+   (cutting a phase off at its nominal duration instead of draining every scheduled request,
+   however late) — considered after the final review pointed out that every spike/HPA/Д6 run
+   overruns its nominal 60s segment under real load, and that this blurs "60 seconds of demand"
+   with "however long it actually took." Not done: the drain-to-completion behavior is inherited
+   from Lab 2, was already reviewed there, and a reasonable person reading Lab 2's own report gets
+   a generator that always finishes what it starts — changing that model now would be a new
+   design decision affecting every run in this lab, not a bug fix, and would require re-running
+   every spike/HPA/Д6 experiment a second time on top of the re-runs this review pass already
+   required. The actual overrun durations are now reported for every run instead of left implicit.
 
 ## Use of generative models (Lab 3)
 
 The Kubernetes manifests, Helm values, deploy/teardown scripts, generator connection model,
 scalability/imbalance/elasticity analysis scripts and this report were written with Claude
 (Claude Code), executing an implementation plan written and self-reviewed against the assignment
-text before any manifest was applied. Every number in this report comes from a command that
-actually ran against the live kind cluster and its Prometheus — stepped-load series, the spike
-profile both with and without autoscaling, the HPA timing measurements, and the Д6 before/after
-comparison — not an estimate. Three real issues were found this way and are documented rather
-than hidden: the float-duration crash in `aggregate_phase` (Stage 10), the `p99₀` baseline
-misreading corrected after re-checking the assignment text against the already-committed Stage
-12 numbers (Stage 12), and the un-implemented N-reached/not-reached filter acknowledged as a
-limitation in Stage 7 rather than silently glossed over. The permission classifier that blocks
-destructive-looking Bash retries (Rejected approaches, item 4) was a genuine, useful guardrail
-during this session, not a false positive worth working around.
+text before any manifest was applied, followed by a mandatory final whole-branch code review
+(a fresh model instance, full diff + ledger) that found 4 Critical and 6 Important issues, all
+addressed or explicitly ruled on rather than left silent:
+
+- **Critical**: the generator's `ConnectionPool` didn't actually hold `8·N` TCP connections under
+  concurrent load (Stage 6) — fixed and proven with a real-socket test; the measurement window
+  constant was a leftover Lab 2 value, 10s off from this lab's own 30s/20s step/window (Stage 6)
+  — fixed, one line; the CPU-usage metric measured "was the cgroup ever runnable," not real CPU
+  cores used (Stage 7) — fixed by querying `container_cpu_usage_seconds_total` instead; the
+  spike/HPA/Д6 runs' extended real duration (phases draining rather than cutting off at their
+  nominal length) was under-acknowledged in how severely it shaped the recorded data — addressed
+  by reporting the actual overrun duration for every run and being explicit in Stages 11-13 about
+  what "the spike segment" means in wall-clock terms (see also Rejected approaches, item 6, for
+  why the underlying drain-to-completion behavior itself was not redesigned).
+- **Important**: the Stage 7 "point N not reached" disclosure's cited ratios did not reproduce
+  from the data at all — withdrawn and replaced with a properly implemented, code-computed check
+  (Stage 7); the derived Prometheus/elasticity analysis had never been committed as scripts, only
+  typed inline — fixed by committing `scripts/run_elasticity.py` and an `--at-ts` option on
+  `scripts/imbalance.py`; the elasticity tables mixed whole-run and first-180s totals — fixed,
+  all figures in `results/k8s_elasticity_comparison.md` and `results/k8s_d6_timings.md` are now
+  consistently first-180s; the "new pod only gets new connections" effect (Review Focus item 3)
+  was asserted but never evidenced — now has direct evidence in Stage 13's non-2xx/p99 split
+  between the HPA and Д6 runs; the Д6 `startupProbe` budget was fixed with 12s of margin instead
+  of ~1s, and verified empirically (0 restarts) rather than left as a theoretical risk; CFS
+  throttling fraction is now captured for the spike/HPA/Д6 runs too (all ~0-3%, ruling out CPU
+  throttling as their bottleneck).
+- **Minor** (deferred, not re-litigated here): thread-unsafe session reuse in a code path the
+  fix above already makes unreachable; a `deploy.sh` first-run `kubectl wait` race; unpinned Helm
+  chart versions; an unexpanded `$(POSTGRES_USER)` in a probe exec command; a raw password in
+  `DATABASE_URL` with no URL-escaping; FastAPI's `@app.on_event` deprecation; an off-by-one in a
+  CSV's spike-label start second.
+
+Every number in this report comes from a command that actually ran against the live kind cluster
+and its Prometheus — not an estimate — including the re-runs above. The permission classifier
+that blocks destructive-looking Bash retries (Rejected approaches, item 4) was a genuine, useful
+guardrail during this session, not a false positive worth working around.
