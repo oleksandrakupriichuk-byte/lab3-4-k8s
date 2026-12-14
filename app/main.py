@@ -7,14 +7,28 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import get_settings
-from app.db import engine
+from app.db import SessionLocal, engine
 from app.errors import ApiError
-from app.metrics import setup_metrics
+from app.metrics import setup_metrics, update_task_gauges
 from app.routers.emergency_calls import router
+from app.routers.tasks import router as tasks_router
 
 app = FastAPI(title="Emergency Calls Service")
 app.include_router(router)
+app.include_router(tasks_router)
 setup_metrics(app)
+
+TASK_GAUGE_UPDATE_INTERVAL_S = 5.0
+
+
+async def _update_task_gauges_loop() -> None:
+    while True:
+        await asyncio.sleep(TASK_GAUGE_UPDATE_INTERVAL_S)
+        try:
+            async with SessionLocal() as session:
+                await update_task_gauges(session)
+        except Exception:
+            pass
 
 
 @app.get("/livez")
@@ -27,6 +41,16 @@ async def _startup_delay() -> None:
     delay = get_settings().startup_delay_s
     if delay:
         await asyncio.sleep(delay)
+
+
+@app.on_event("startup")
+async def _start_task_gauges_loop() -> None:
+    app.state.task_gauges_task = asyncio.create_task(_update_task_gauges_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_task_gauges_loop() -> None:
+    app.state.task_gauges_task.cancel()
 
 
 @app.on_event("shutdown")

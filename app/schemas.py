@@ -48,3 +48,38 @@ class EmergencyCallList(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class TaskResultOut(BaseModel):
+    token: int
+    worker_id: str
+    result: dict
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class TaskOut(BaseModel):
+    id: UUID
+    record_id: UUID
+    status: str
+    seed: int
+    attempts: int
+    max_attempts: int
+    token: int
+    lease_until: datetime | None
+    worker_id: str | None
+    run_after: datetime | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    result: TaskResultOut | None
+
+    model_config = {"from_attributes": True}
+
+
+class TaskList(BaseModel):
+    items: list[TaskOut]
+    total: int
+    limit: int
+    offset: int

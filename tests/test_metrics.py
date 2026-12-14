@@ -1,4 +1,9 @@
-from app.metrics import CgroupThrottleCollector, parse_cpu_stat
+import asyncio
+
+from conftest import db_session, make_emergency_call
+
+from app import task_crud
+from app.metrics import CgroupThrottleCollector, parse_cpu_stat, tasks_queued, tasks_running, update_task_gauges
 
 
 def test_metrics_endpoint_reports_request_count_and_duration(client):
@@ -26,3 +31,21 @@ def test_metrics_endpoint_survives_missing_cgroup_file(client, monkeypatch):
     monkeypatch.setattr("app.metrics.find_cpu_stat_path", lambda: None)
     response = client.get("/metrics")
     assert response.status_code == 200
+
+
+def test_tasks_queued_and_running_gauges_reflect_db_counts():
+    async def _run():
+        async with db_session() as db:
+            call = await make_emergency_call(db)
+            for _ in range(3):
+                await task_crud.create_task(db, record_id=call.id, seed=1)
+            for _ in range(2):
+                task = await task_crud.create_task(db, record_id=call.id, seed=1)
+                task.status = "running"
+                await db.commit()
+
+            await update_task_gauges(db)
+
+    asyncio.run(_run())
+    assert tasks_queued._value.get() == 3
+    assert tasks_running._value.get() == 2

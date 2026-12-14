@@ -10,8 +10,12 @@ from prometheus_client import (
     generate_latest,
 )
 from prometheus_client.core import CounterMetricFamily
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
+
+from app.models import Task
 
 CGROUP_V2_CPU_STAT = "/sys/fs/cgroup/cpu.stat"
 CGROUP_V1_CPU_STAT = "/sys/fs/cgroup/cpu,cpuacct/cpu.stat"
@@ -29,6 +33,20 @@ REQUEST_DURATION = Histogram(
     buckets=BUCKETS_SECONDS,
 )
 REQUESTS_IN_PROGRESS = Gauge("http_requests_in_progress", "HTTP requests currently being processed")
+
+tasks_queued = Gauge("tasks_queued", "Number of tasks currently in status=queued")
+tasks_running = Gauge("tasks_running", "Number of tasks currently in status=running")
+
+
+async def update_task_gauges(db: AsyncSession) -> None:
+    queued = (
+        await db.execute(select(func.count()).select_from(Task).where(Task.status == "queued"))
+    ).scalar_one()
+    running = (
+        await db.execute(select(func.count()).select_from(Task).where(Task.status == "running"))
+    ).scalar_one()
+    tasks_queued.set(queued)
+    tasks_running.set(running)
 
 
 class MetricsMiddleware(BaseHTTPMiddleware):
