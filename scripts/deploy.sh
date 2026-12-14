@@ -28,7 +28,8 @@ kubectl apply -f "$ROOT/k8s/db-migrate-job.yaml"
 kubectl wait --for=condition=complete job/db-migrate --timeout=120s
 
 # --- Task 3: web service ---
-# (kubectl apply -f k8s/web-configmap.yaml -f k8s/web-deployment.yaml -f k8s/web-service.yaml)
+kubectl apply -f "$ROOT/k8s/web-configmap.yaml" -f "$ROOT/k8s/web-deployment.yaml" -f "$ROOT/k8s/web-service.yaml"
+kubectl wait --for=condition=ready pod -l app=web --timeout=120s
 
 # --- Task 4: monitoring (Helm) ---
 # (helm install kube-prometheus-stack / postgres-exporter / metrics-server)

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  DB_POOL_SIZE: "10"
+  PAGINATION_DEFAULT_LIMIT: "50"
+  PAGINATION_MAX_LIMIT: "200"
