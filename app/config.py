@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     pagination_max_limit: int
     db_pool_size: int
     pod_name: str | None = None
+    startup_delay_s: float = 0
 
 
 @lru_cache

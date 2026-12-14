@@ -1,3 +1,4 @@
+import asyncio
 import socket
 
 from fastapi import FastAPI, Request, Response
@@ -19,6 +20,13 @@ setup_metrics(app)
 @app.get("/livez")
 async def livez() -> Response:
     return Response(status_code=200)
+
+
+@app.on_event("startup")
+async def _startup_delay() -> None:
+    delay = get_settings().startup_delay_s
+    if delay:
+        await asyncio.sleep(delay)
 
 
 @app.on_event("shutdown")

@@ -1,0 +1,93 @@
+# Additional requirement Д6: a 15s startup delay (STARTUP_DELAY_S=15) plus a
+# startupProbe sized to not mark the pod ready before the delay elapses
+# (periodSeconds*failureThreshold=20s > 15s). This is a standalone variant of
+# k8s/web-deployment.yaml, applied only for this task's own measurement --
+# the main manifest's STARTUP_DELAY_S default (0) is untouched so every
+# earlier task's `scripts/deploy.sh` keeps its existing behavior.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: web
+          image: emergency-calls-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: web
+              containerPort: 8000
+          resources:
+            requests:
+              cpu: 500m
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: DATABASE_URL
+              value: postgresql+asyncpg://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db-0.db.default.svc.cluster.local:5432/$(POSTGRES_DB)
+            - name: DB_POOL_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: web-config
+                  key: DB_POOL_SIZE
+            - name: PAGINATION_DEFAULT_LIMIT
+              valueFrom:
+                configMapKeyRef:
+                  name: web-config
+                  key: PAGINATION_DEFAULT_LIMIT
+            - name: PAGINATION_MAX_LIMIT
+              valueFrom:
+                configMapKeyRef:
+                  name: web-config
+                  key: PAGINATION_MAX_LIMIT
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: STARTUP_DELAY_S
+              value: "15"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 4
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8000
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
