@@ -18,8 +18,15 @@ async def _insert_and_claim(dsn: str) -> dict:
             "VALUES ($1, $2, 'queued', 1, $3)",
             task_id, record_id, datetime.now(timezone.utc),
         )
-        claimed = await claim_atomic(conn, worker_id="test-worker", lease_seconds=10.0)
-        return claimed
+        # claim_atomic always claims the oldest queued row, not necessarily
+        # the one just inserted: a module-scoped real_postgres container is
+        # shared across tests in the same file, and an earlier test's task
+        # requeued back to 'queued' would otherwise be claimed instead. Drain
+        # any such leftovers (never belonging to this call) before returning.
+        while True:
+            claimed = await claim_atomic(conn, worker_id="test-worker", lease_seconds=10.0)
+            if claimed is None or claimed["id"] == task_id:
+                return claimed
     finally:
         await conn.close()
 
