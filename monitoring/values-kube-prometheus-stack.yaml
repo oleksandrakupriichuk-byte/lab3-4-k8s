@@ -1,0 +1,32 @@
+prometheus:
+  service:
+    type: NodePort
+    nodePort: 30090
+  prometheusSpec:
+    scrapeInterval: 5s
+    podMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelectorNilUsesHelmValues: false
+  additionalPodMonitors:
+    - name: web
+      podMetricsEndpoints:
+        - port: web
+          path: /metrics
+          interval: 5s
+      selector:
+        matchLabels:
+          app: web
+
+kubeStateMetrics:
+  enabled: true
+
+kubelet:
+  enabled: true
+
+nodeExporter:
+  enabled: true
+
+grafana:
+  enabled: false
+
+alertmanager:
+  enabled: false

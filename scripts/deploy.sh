@@ -32,4 +32,23 @@ kubectl apply -f "$ROOT/k8s/web-configmap.yaml" -f "$ROOT/k8s/web-deployment.yam
 kubectl wait --for=condition=ready pod -l app=web --timeout=120s
 
 # --- Task 4: monitoring (Helm) ---
-# (helm install kube-prometheus-stack / postgres-exporter / metrics-server)
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
+helm repo update prometheus-community >/dev/null
+
+helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+  -f "$ROOT/monitoring/values-kube-prometheus-stack.yaml" \
+  --wait --timeout 5m
+
+set -a; source "$ROOT/.env"; set +a
+helm upgrade --install postgres-exporter prometheus-community/prometheus-postgres-exporter \
+  --set config.datasource.host=db-0.db.default.svc.cluster.local \
+  --set-string config.datasource.port=5432 \
+  --set config.datasource.user="$POSTGRES_USER" \
+  --set config.datasource.passwordSecret.name=db-secret \
+  --set config.datasource.passwordSecret.key=POSTGRES_PASSWORD \
+  --set config.datasource.database="$POSTGRES_DB" \
+  --wait --timeout 5m
+
+helm upgrade --install metrics-server metrics-server --repo https://kubernetes-sigs.github.io/metrics-server/ \
+  --set args={--kubelet-insecure-tls} \
+  --wait --timeout 5m
