@@ -1,6 +1,7 @@
 import asyncio
 import os
 import random
+import time
 
 import asyncpg
 import requests
@@ -8,6 +9,12 @@ import requests
 from worker.claim import claim_atomic
 from worker.config import WorkerConfig
 from worker.lease import heartbeat, release_task
+from worker.metrics import (
+    worker_claims_total,
+    worker_task_duration_seconds,
+    worker_tasks_in_flight,
+    worker_tasks_total,
+)
 from worker.results import store_result_and_complete
 from worker.slice_processing import histogram_stretch, generate_slice
 
@@ -23,22 +30,43 @@ async def _heartbeat_loop(database_url: str, task_id, token: int, lease_seconds:
         await conn.close()
 
 
+async def _claim_and_record(conn: asyncpg.Connection, cfg: WorkerConfig) -> dict | None:
+    start = time.perf_counter()
+    row = await claim_atomic(conn, cfg.worker_id, cfg.lease_seconds)
+    worker_task_duration_seconds.labels(step="claim").observe(time.perf_counter() - start)
+    worker_claims_total.labels(result="task" if row is not None else "empty").inc()
+    return row
+
+
 async def _process_one_claimed_task(conn: asyncpg.Connection, cfg: WorkerConfig, row: dict) -> None:
+    worker_tasks_in_flight.inc()
     heartbeat_task = asyncio.create_task(
         _heartbeat_loop(cfg.database_url, row["id"], row["token"], cfg.lease_seconds)
     )
     try:
         try:
+            fetch_start = time.perf_counter()
             await asyncio.to_thread(
                 requests.get, f"{cfg.web_base_url}/emergency-calls/{row['record_id']}", timeout=10
             )
+            worker_task_duration_seconds.labels(step="fetch").observe(
+                time.perf_counter() - fetch_start
+            )
+
+            process_start = time.perf_counter()
             values = generate_slice(row["seed"], cfg.slice_size)
             stretch = histogram_stretch(values, cfg.q_lo, cfg.q_hi)
+            worker_task_duration_seconds.labels(step="process").observe(
+                time.perf_counter() - process_start
+            )
         except Exception:
             # A processing exception (including the Ф3 seed=0 poison hook) is
             # released immediately rather than left for the lease to expire:
             # the worker is still alive and can give the task back right away.
+            released_to_failed = row["attempts"] >= row["max_attempts"]
             await release_task(conn, row["id"], row["token"], row["attempts"], row["max_attempts"])
+            if released_to_failed:
+                worker_tasks_total.labels(result="failed").inc()
             return
 
         if random.random() < cfg.fail_rate:
@@ -51,8 +79,12 @@ async def _process_one_claimed_task(conn: asyncpg.Connection, cfg: WorkerConfig,
             "mean": stretch.mean,
             "stddev": stretch.stddev,
         }
-        await store_result_and_complete(conn, row["id"], row["token"], cfg.worker_id, result)
+        store_start = time.perf_counter()
+        completed = await store_result_and_complete(conn, row["id"], row["token"], cfg.worker_id, result)
+        worker_task_duration_seconds.labels(step="store").observe(time.perf_counter() - store_start)
+        worker_tasks_total.labels(result="done" if completed else "lost").inc()
     finally:
+        worker_tasks_in_flight.dec()
         heartbeat_task.cancel()
         try:
             await heartbeat_task
@@ -64,7 +96,7 @@ async def run_worker(cfg: WorkerConfig, shutdown_event: asyncio.Event) -> None:
     conn = await asyncpg.connect(cfg.database_url)
     try:
         while not shutdown_event.is_set():
-            row = await claim_atomic(conn, cfg.worker_id, cfg.lease_seconds)
+            row = await _claim_and_record(conn, cfg)
             if row is None:
                 await asyncio.sleep(cfg.poll_interval_ms / 1000)
                 continue

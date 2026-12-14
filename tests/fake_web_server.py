@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -7,8 +8,11 @@ import pytest
 
 class _FakeWebHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    response_delay_s = 0.0
 
     def do_GET(self) -> None:
+        if self.response_delay_s:
+            time.sleep(self.response_delay_s)
         body = json.dumps({"id": self.path.rsplit("/", 1)[-1], "call_number": "C-0001"}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -20,6 +24,10 @@ class _FakeWebHandler(BaseHTTPRequestHandler):
         pass
 
 
+def set_fake_web_server_delay(delay_seconds: float) -> None:
+    _FakeWebHandler.response_delay_s = delay_seconds
+
+
 @pytest.fixture
 def fake_web_server():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeWebHandler)
@@ -28,5 +36,6 @@ def fake_web_server():
     try:
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
+        _FakeWebHandler.response_delay_s = 0.0
         server.shutdown()
         thread.join(timeout=5)
