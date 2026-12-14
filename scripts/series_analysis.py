@@ -61,6 +61,30 @@ def find_x_n(csv_path: str) -> dict:
                 "window_global_seconds": [int(r["second"]) for r in window_rows],
             }
 
+    # Per the assignment: point N is "not reached" (exclude from the USL fit)
+    # if the run's own last (highest-target) step still achieved >= 0.9 of
+    # its target -- i.e. the stepped run never actually found a collapse.
+    last_rate = max(groups)
+    last_summaries = [
+        SecondSummary(
+            second=i,
+            target_rate=last_rate,
+            actual_send_rate=int(r["actual_send_rate"]),
+            achieved_rate=int(r["achieved_rate"]),
+            count_2xx=int(r["count_2xx"]),
+            count_non_2xx=int(r["count_non_2xx"]),
+            count_conn_errors=int(r["count_conn_errors"]),
+            p50_ms=float(r["p50_ms"]),
+            p95_ms=float(r["p95_ms"]),
+            p99_ms=float(r["p99_ms"]),
+        )
+        for i, r in enumerate(groups[last_rate])
+    ]
+    last_mean, _ = window_average_achieved(last_summaries, TRANSIENT_S, WINDOW_S)
+    best["last_step_target_rate"] = last_rate
+    best["last_step_ratio"] = last_mean / last_rate
+    best["reached"] = (last_mean / last_rate) < 0.9
+
     max_global_second = int(rows[-1]["second"])
     mtime_epoch = int(os.path.getmtime(csv_path))
     start_time = mtime_epoch - max_global_second - 1
@@ -78,13 +102,27 @@ def query_prometheus(prometheus_url: str, pod_pattern: str, ts: int) -> dict:
     # Instant queries this close to "now" occasionally land in a scrape gap
     # and come back empty even though the series exists seconds earlier;
     # step the timestamp back a few scrape intervals until data appears.
+    #
+    # container_cpu_usage_seconds_total's own rate() is the actual CPU-cores
+    # used; a [20s] range frequently comes back empty for this series on this
+    # cluster (likely a duplicate-series/staleness artifact), so it's queried
+    # over [1m] instead -- container_cpu_cfs_periods_total's rate (an earlier
+    # version of this script used periods*0.1 as a CPU-usage proxy) only
+    # tells you whether the cgroup was ever runnable in a period, which reads
+    # ~100% for any busy pod regardless of how much CPU it actually used; kept
+    # here only for the throttled/total periods ratio, which is unaffected.
+    cpu_query = f'rate(container_cpu_usage_seconds_total{{pod=~"{pod_pattern}",container="web"}}[1m])'
     periods_query = f'rate(container_cpu_cfs_periods_total{{pod=~"{pod_pattern}",container="web"}}[20s])'
     throttled_query = f'rate(container_cpu_cfs_throttled_periods_total{{pod=~"{pod_pattern}",container="web"}}[20s])'
     # Merge across a few scrape-interval offsets rather than stopping at the
     # first non-empty result -- different pods can land in different gaps.
+    per_pod_cpu: dict[str, float] = {}
     periods_by_pod: dict[str, float] = {}
     throttled_by_pod: dict[str, float] = {}
     for offset in (0, 5, 10, 15, 20):
+        for row in q(cpu_query, ts - offset):
+            pod = row["metric"]["pod"]
+            per_pod_cpu.setdefault(pod, float(row["value"][1]))
         for row in q(periods_query, ts - offset):
             pod = row["metric"]["pod"]
             periods_by_pod.setdefault(pod, float(row["value"][1]))
@@ -93,7 +131,6 @@ def query_prometheus(prometheus_url: str, pod_pattern: str, ts: int) -> dict:
             throttled_by_pod.setdefault(pod, float(row["value"][1]))
     buckets_raw = q("sum by (le) (increase(http_request_duration_seconds_bucket[20s]))", ts)
 
-    per_pod_cpu = {pod: v * 0.1 for pod, v in periods_by_pod.items()}
     per_pod_throttle = {}
     for pod, p in periods_by_pod.items():
         t = throttled_by_pod.get(pod, 0.0)
