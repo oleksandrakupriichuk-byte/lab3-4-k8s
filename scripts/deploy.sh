@@ -20,7 +20,12 @@ docker build -t "$IMAGE" "$ROOT"
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 
 # --- Task 2: PostgreSQL ---
-# (kubectl apply -f k8s/db-service.yaml -f k8s/db-statefulset.yaml, Secret, migrate Job)
+kubectl create secret generic db-secret --from-env-file="$ROOT/.env" --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f "$ROOT/k8s/db-service.yaml" -f "$ROOT/k8s/db-statefulset.yaml"
+kubectl wait --for=condition=ready pod/db-0 --timeout=120s
+kubectl delete job db-migrate --ignore-not-found
+kubectl apply -f "$ROOT/k8s/db-migrate-job.yaml"
+kubectl wait --for=condition=complete job/db-migrate --timeout=120s
 
 # --- Task 3: web service ---
 # (kubectl apply -f k8s/web-configmap.yaml -f k8s/web-deployment.yaml -f k8s/web-service.yaml)

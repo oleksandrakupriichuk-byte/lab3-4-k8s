@@ -1,0 +1,38 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: emergency-calls-service:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "migrations/cli.py", "upgrade", "head"]
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: DATABASE_URL
+              value: postgresql+asyncpg://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db-0.db.default.svc.cluster.local:5432/$(POSTGRES_DB)
+            - name: PAGINATION_DEFAULT_LIMIT
+              value: "50"
+            - name: PAGINATION_MAX_LIMIT
+              value: "200"
+            - name: DB_POOL_SIZE
+              value: "10"
