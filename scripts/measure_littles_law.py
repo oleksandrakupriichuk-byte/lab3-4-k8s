@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from loadgen.tasks import create_tasks  # noqa: E402
 from scripts.measure_duplication import _db_env  # noqa: E402
 
-X_R = 50.00  # Task 11, results/worker_throughput_4.csv
+X_R = 63.07  # Task 11, results/worker_throughput_4.csv
 PROMETHEUS_URL = "http://localhost:9090"
 
 

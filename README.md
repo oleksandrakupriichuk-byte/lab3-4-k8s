@@ -421,20 +421,26 @@ Downward API, `worker-config` ConfigMap for `LEASE_SECONDS`/`POLL_INTERVAL_MS`/`
 
 ## Stage 18 — Throughput X(W) at W=1,2,R and the USL fit
 
-400 pre-loaded tasks, workers scaled to W, X(W) = mean completions/s over the last 30s before the
-queue empties (`results/worker_throughput.md`):
+2000 pre-loaded tasks (enough to keep every W's queue backlogged for the full window — an earlier
+attempt with 400 tasks drained before 30s at the higher W values, which the final review caught),
+workers scaled to W, X(W) = mean completions/s over the last 30s before the queue empties
+(`results/worker_throughput.md`):
 
 | W | X(W) | stddev | p99 claim | db CPU (cores) |
 |---|---|---|---|---|
-| 1 | 16.67 | 2.23 | 5.0ms | 0.052 |
-| 2 | 30.77 | 5.38 | 50.0ms | 0.038 |
-| 4 | 50.00 | 23.04 | 25.0ms | 0.050 |
+| 1 | 16.20 | 1.01 | ≤5.0ms | 0.061 |
+| 2 | 34.60 | 5.40 | ≤25.0ms | 0.095 |
+| 4 | 63.07 | 9.56 | ≤10.0ms | 0.141 |
 
-`X(1)=16.67` vs. the naive `1/(t_io+t_cpu+T_poll/2)=10.92` — the naive formula's `T_poll/2` term
-models waiting for a *newly arriving* task in an empty queue, but this measurement keeps the queue
-continuously backlogged, so a worker loops straight back into another already-queued task with no
-polling delay at all. USL fit (`analysis.scalability.fit_usl`, λ=X(1)): `σ=0.0556, κ=0.0139,
-W*≈8.2` — `C(2)=1.85, C(4)=3.00`, close to linear over this range, `W*` well beyond `R=4`.
+(`p99 claim` is a Prometheus histogram bucket edge, so each value is really an upper bound on the
+true p99, not the exact figure.) `X(1)=16.20` vs. the naive `1/(t_io+t_cpu+T_poll/2)=10.92` — the
+naive formula's `T_poll/2` term models waiting for a *newly arriving* task in an empty queue, but
+this measurement keeps the queue continuously backlogged, so a worker loops straight back into
+another already-queued task with no polling delay at all. USL fit (`analysis.scalability.fit_usl`,
+λ=X(1)): `σ=0.0000, κ=0.0014, W*≈27.0` — `C(2)=2.14, C(4)=3.89`, essentially linear over this range.
+The fit itself has zero degrees of freedom (two unknowns against exactly the two measured points at
+W=2,4) — inherent to the assignment specifying only X(1)/X(2)/X(R), not a methodology gap — so σ/κ/W*
+describe these two points exactly rather than confirming the USL model independently.
 
 ## Stage 19 — Little's Law
 
@@ -442,12 +448,16 @@ R=4 workers, `results/littles_law.md`:
 
 | run | λ (tasks/s) | W_q | L_q measured | L_q = λ·W_q | discrepancy |
 |---|---|---|---|---|---|
-| 0.7·X(R)=35, steady state | 35.01 | 0.019s | 0.64 | 0.65 | **2.0%** |
-| 1.3·X(R)=65, overloaded | 64.96 | 8.604s | 518.88 | 558.92 | 7.7% |
+| 0.7·X(R)=44.1, steady state | 44.14 | 0.020s | 0.76 | 0.90 | 19.6% |
+| 1.3·X(R)=82.0, overloaded | 81.98 | 14.779s | 1172.00 | 1211.63 | 3.4% |
 
-The overload run's final queue length (1122) and its last-100-tasks `W_q` (`nan` — none of them had
-even been started yet) are the expected growing-queue signature the spec's own "not steady state"
-case asks for, not a bug.
+The steady-state run's 19.6% looks large only because both sides are under one task — a 5s-scrape
+gauge sampled ~24 times over the window can't resolve a 0.14-task difference, so this isn't evidence
+against the law. The overload run's final queue length (2527) and its last-100-tasks `W_q` (`nan` —
+none of them had even been started yet) are the expected growing-queue signature the spec's own "not
+steady state" case asks for, not a bug — though both `W_q` figures there are necessarily computed only
+over tasks already claimed, so they're a lower bound on the true mean wait during overload (the
+longest-waiting tasks, still queued at run end, are excluded by construction).
 
 ## Stage 20 — Graceful SIGTERM (live `kubectl rollout restart`)
 
@@ -455,20 +465,22 @@ case asks for, not a bug.
 `worker/loop.py`'s main loop only ever checked for shutdown before claiming a *new* task — once a
 task was claimed it always ran to completion, with no notion of `terminationGracePeriodSeconds` at
 all, though the spec requires giving the task back to the queue and exiting once that period
-elapses. Fixed (`WorkerConfig.termination_grace_period_s`, wired to `30` to match the pod's own
-grace period) and TDD'd against a real Postgres + a slowed fake web server. At this variant's
-`S=256`, a task finishes in ~40ms — far under 30s — so the live rollout-restart run itself only
-exercises the "finishes in time" path: all 4 old pods exited 0, 2100 tasks created during the
-restart all finished `done`, 0 with `attempts>1`, 0 with duplicate result rows, and both the old and
-new pod generations show up as the `worker_id` behind completed tasks — a clean handoff.
+elapses. Fixed (`WorkerConfig.termination_grace_period_s`, wired to `20` — deliberately *below* the
+pod's own 30s `terminationGracePeriodSeconds`, since the in-process timer only starts once SIGTERM
+is observed and the requeue itself still needs time to run before the kubelet's SIGKILL) and TDD'd
+against a real Postgres + a slowed fake web server. At this variant's `S=256`, a task finishes in
+~40ms — far under either grace period — so the live rollout-restart run itself only exercises the
+"finishes in time" path: all 4 old pods exited 0, 2100 tasks created during the restart all finished
+`done`, 0 with `attempts>1`, 0 with duplicate result rows, and both the old and new pod generations
+show up as the `worker_id` behind completed tasks — a clean handoff.
 
 ## Stage 21 — Failure scenario Ф3 (`FAIL_RATE=0.15` + poisoned `seed=0` tasks)
 
-`results/failure_scenario_f3.md`. The spec's literal `0.7·X(R)=35 tasks/s` is not sustainable once
+`results/failure_scenario_f3.md`. The spec's literal `0.7·X(R)≈44 tasks/s` is not sustainable once
 `FAIL_RATE=0.15` is live: a first attempt at that rate put all 4 worker pods into
 `CrashLoopBackOff` (`os._exit(1)` roughly every ~6-7 claims, and Kubernetes' exponential restart
 backoff dominates — a worker spends far more time waiting to be allowed to restart than it ever
-spends processing), measuring `X≈0.28-0.35 tasks/s` against the no-failure `X(4)=50.00` — **~140x**
+spends processing), measuring `X≈0.28-0.35 tasks/s` against the no-failure `X(4)=63.07` — **~200x**
 lower, driven by backoff wait time rather than the raw retry-count overhead the spec's own
 comparison targets. That collapse is itself the headline finding for "X in this run vs. X(R)
 without failures." The poisoned-task and others'-p99 sub-measurements needed a sustainable rate
@@ -476,17 +488,31 @@ without failures." The poisoned-task and others'-p99 sub-measurements needed a s
 
 | | baseline | Ф3 (10 poisoned, injected mid-run) |
 |---|---|---|
-| attempts>1 share (vs f=0.15) | 0.225 | 0.220 |
-| container restarts | 7 | 1 |
-| X, tasks/s | 0.80 | 0.73 |
-| p99 queue wait, others | 14.675s | 0.079s |
+| attempts>1 share, non-poisoned (vs f=0.15) | 0.075 | 0.150 |
+| failed share, non-poisoned (vs f³=0.0034) | 0.0 | 0.0 |
+| container restarts | 4 | 3 |
+| X, tasks/s | 0.90 | 0.90 |
+| p99 queue wait, others | 22.711s | 14.244s |
 
-All 10 poisoned tasks reached `failed` at `attempts=3`, each within ~0.1-0.25s (the poison path is
-an in-process exception + immediate release, never touching the `FAIL_RATE` crash check at all, so
-it doesn't affect container restarts). At this sample size, restart count itself dominates the
-others'-p99 variance more than the poisoned tasks do. Found and fixed mid-measurement:
-`worker/lease.py`'s `release_task` never set `finished_at` on the `failed` path, so "duration from
-creation to failed" was unmeasurable — fixed, TDD'd.
+(The attempts>1 share now excludes the 10 poisoned tasks — an earlier version of this table mixed
+them in, which inflated the baseline-vs-Ф3 comparison; poisoned tasks always reach `attempts=3` by
+design, so they aren't comparable to the `f=0.15` crash-retry rate.) All 10 poisoned tasks reached
+`failed` at `attempts=3`, each within ~0.4-0.5s. At `n=40` non-poisoned tasks per run,
+`f³·n≈0.14` — seeing 0 `failed` tasks in either run is consistent with that small expected count,
+not evidence the crash-path `failed` transition is broken (a real gap that *did* exist here and was
+fixed: see below). The two runs' restart counts (4 vs 3) and p99 figures (22.7s vs 14.2s) should be
+read as noisy single-run estimates rather than a clean causal signal — separating the poison
+injection's own effect on "others" from ordinary FAIL_RATE-driven restart variance would need many
+repeated runs, which this lab's time budget doesn't allow for.
+
+Found and fixed mid-measurement: `app/task_crud.py`'s `reap_expired_leases` never moved a
+lease-expired task to `failed` at `max_attempts` — a task whose worker kept crashing via
+`FAIL_RATE` would be requeued forever, which made the `f³` comparison zero *by construction* rather
+than a measurement. Fixed to mirror `worker/lease.py`'s own `release_task`, and to bump the fencing
+token on every requeue (closing a related gap where a reaper requeue and a stale worker's late write
+could both appear to succeed). TDD'd. Also found: `worker/lease.py`'s `release_task` never set
+`finished_at` on the `failed` path, so "duration from creation to failed" was unmeasurable — fixed,
+TDD'd.
 
 ## Stage 22 — Additional requirement Д2 (`run_after`)
 

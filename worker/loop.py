@@ -147,6 +147,7 @@ async def _process_with_grace_timeout(
             {process_task, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED
         )
         if process_task in done:
+            await process_task
             return
     finally:
         if not shutdown_waiter.done():

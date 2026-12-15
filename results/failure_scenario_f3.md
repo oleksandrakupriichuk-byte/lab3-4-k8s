@@ -6,64 +6,81 @@ R=4 workers, `FAIL_RATE="0.15"` on `deployment/worker`. Each run: queue drained 
 `PoisonSeedError` for `seed=0`, which `_process_one_claimed_task` catches and releases immediately
 (no container crash involved).
 
-## A real gap found while measuring this: `release_task`'s `failed` path never set `finished_at`
+## Two real gaps found while measuring this
 
-The spec asks to record "тривалість від створення до failed" (created-to-failed duration) for the
-poisoned tasks, but `worker/lease.py`'s `release_task` only ever set `status='failed'` on the
-max-attempts path, never `finished_at` — so that duration was unmeasurable. Fixed: the `failed` branch
-now also sets `finished_at = now()`, covered by
-`tests/test_lease.py::test_release_task_sets_finished_at_when_it_fails` (RED→GREEN).
+**The expired-lease reaper never moved a task to `failed` at `max_attempts`.** `app/task_crud.py`'s
+`reap_expired_leases` only ever requeued an expired-lease task back to `queued`, with no bound at
+all — a task whose worker keeps crashing via `FAIL_RATE` (`os._exit(1)`, no release) would be
+requeued forever, never reaching `failed`, which made the spec's `f³` comparison zero by
+construction rather than a measurement. Fixed: the reaper now moves a task to `failed` (with
+`finished_at` set) when its `attempts` has already reached `max_attempts`, mirroring
+`worker/lease.py`'s own `release_task`, and bumps the fencing `token` on every requeue so a worker
+that resumes after its own lease expired has every later command of its rejected as stale (this
+second part also closes a gap against Review Focus item 3: a reaper requeue and a late write from
+the same stale worker could previously both "succeed", harmlessly in practice but not as the spec's
+"exactly one wins" guarantee describes). Covered by
+`tests/test_task_crud.py::test_reap_expired_leases_fails_a_task_that_already_hit_max_attempts` and
+`::test_reap_expired_leases_bumps_the_token_when_requeuing` (RED→GREEN).
+
+Separately: `release_task`'s own `failed` branch never set `finished_at`, making "тривалість від
+створення до failed" (created-to-failed duration) unmeasurable for the poisoned tasks. Fixed, TDD'd
+(`tests/test_lease.py::test_release_task_sets_finished_at_when_it_fails`).
 
 ## Found while measuring this (not a bug, a real K8s interaction): CrashLoopBackOff dominates throughput loss
 
-A first attempt at the spec's literal `0.7·X(R) = 35 tasks/s` for 300s produced a 10,000+ task backlog
-and **all 4 worker pods in `CrashLoopBackOff`** — `FAIL_RATE=0.15`'s `os._exit(1)` crash happens roughly
-once every ~6-7 claimed tasks per worker; at 35 tasks/s that's several crashes per worker per minute,
-and Kubernetes' exponential restart backoff (10s, 20s, 40s, ...) means a worker spends far more time
-*waiting to be allowed to restart* than it ever spends processing. Measured at that intensity:
-`X ≈ 0.28-0.35 tasks/s` against the no-failure `X(4)=50.00` — about **140x** lower, driven by backoff
-wait time, not by the raw `1/(1-f)` retry-count overhead the spec's own formula implies. This is itself
-the headline result for "X у цьому прогоні порівняно з X(R) без падінь."
+A first attempt at the spec's literal `0.7·X(R) ≈ 44 tasks/s` for 300s produced a 10,000+ task
+backlog and **all 4 worker pods in `CrashLoopBackOff`** — `FAIL_RATE=0.15`'s `os._exit(1)` crash
+happens roughly once every ~6-7 claimed tasks per worker; at that creation rate that's several
+crashes per worker per minute, and Kubernetes' exponential restart backoff (10s, 20s, 40s, ...)
+means a worker spends far more time *waiting to be allowed to restart* than it ever spends
+processing. Measured at that intensity: `X ≈ 0.28-0.35 tasks/s` against the no-failure `X(4)=63.07`
+— roughly **180-220x** lower, driven by backoff wait time, not by the raw `1/(1-f)` retry-count
+overhead the spec's own formula implies. This is itself the headline result for "X у цьому прогоні
+порівняно з X(R) без падінь."
 
-Ruling: 35 tasks/s is not a sustainable creation rate once `FAIL_RATE=0.15` is active on this cluster
-(real CrashLoopBackOff behavior, not a measurement artifact) — the poisoned-task and "others' p99"
+Ruling: that rate is not sustainable once `FAIL_RATE=0.15` is active on this cluster (real
+CrashLoopBackOff behavior, not a measurement artifact) — the poisoned-task and "others' p99"
 sub-measurements need the queue to actually drain to be meaningful, so those were measured at a much
-lower, sustainable rate (1 task/s, 40s) instead, where the pool can mostly keep up. Both runs below used
-this same, directly-comparable rate.
+lower, sustainable rate (1 task/s, 40s) instead, where the pool can mostly keep up. Both runs below
+used this same, directly-comparable rate and queue-drain precondition.
 
 | | baseline (no poison) | Ф3 (10 poisoned tasks injected at t=15s) |
 |---|---|---|
 | tasks created | 40 | 50 (incl. 10 poisoned) |
-| attempts>1 share (vs f=0.15) | 0.225 | 0.220 |
+| attempts>1 share, non-poisoned (vs f=0.15) | 0.075 | 0.150 |
 | failed share, non-poisoned (vs f³=0.003375) | 0.0 | 0.0 |
-| container restarts | 7 | 1 |
-| X, tasks/s (vs X(4)=50.00 without failures) | 0.80 | 0.73 |
-| p99 queue wait, non-poisoned tasks | 14.675s | 0.079s |
+| container restarts | 4 | 3 |
+| X, tasks/s (vs X(4)=63.07 without failures) | 0.90 | 0.90 |
+| p99 queue wait, non-poisoned tasks | 22.711s | 14.244s |
 
-At this sample size (≤50 tasks, ≤7 restarts), the restart count itself is the dominant source of
-variance in "others' p99 queue wait" (compare the two 240s full-intensity runs earlier, which saw
-20-24 restarts each) — the gap between 14.675s and 0.079s here reflects that restart-count randomness,
-not a detectable effect of the poisoned tasks themselves: the poisoned tasks fail via an in-process
-exception, never triggering the `FAIL_RATE` crash check, so they don't touch container restarts at all.
+At `n=40` non-poisoned tasks per run, `f³·n ≈ 0.14` — observing 0 `failed` tasks in either run is
+consistent with that small expected count, not evidence the mechanism is broken (it provably isn't:
+the poisoned tasks below do reach `failed`, and the reaper fix above makes the crash-path `failed`
+transition reachable in principle; this sample is simply too small to expect to see one). The two
+runs' restart counts (4 vs 3) are close but not identical — both `p99` values above should be read
+as noisy single-run estimates (FAIL_RATE crashes land at random moments regardless of the poison
+injection) rather than a clean causal before/after signal; a materially larger sample (many repeated
+runs, or one far longer run) would be needed to separate the poison's own effect on "others" from
+ordinary FAIL_RATE-driven variance, which this lab's time budget does not allow for.
 
 ## Poisoned (seed=0) tasks: all 10 reached `failed`
 
 | status | attempts | created → failed duration |
 |---|---|---|
-| failed | 3 | 0.094s |
-| failed | 3 | 0.098s |
-| failed | 3 | 0.145s |
-| failed | 3 | 0.163s |
-| failed | 3 | 0.164s |
-| failed | 3 | 0.182s |
-| failed | 3 | 0.193s |
-| failed | 3 | 0.194s |
-| failed | 3 | 0.241s |
-| failed | 3 | 0.250s |
+| failed | 3 | 0.356s |
+| failed | 3 | 0.360s |
+| failed | 3 | 0.369s |
+| failed | 3 | 0.374s |
+| failed | 3 | 0.381s |
+| failed | 3 | 0.387s |
+| failed | 3 | 0.441s |
+| failed | 3 | 0.445s |
+| failed | 3 | 0.454s |
+| failed | 3 | 0.460s |
 
-All 10 hit `max_attempts=3` and transitioned to `failed`, each within a quarter of a second — the
-poison path (processing-step exception → immediate release, no lease-expiry wait) is fast by design.
-`task_results` had 0 duplicate rows across every run in this task.
+All 10 hit `max_attempts=3` and transitioned to `failed`, each within half a second — the poison path
+(processing-step exception → immediate release, no lease-expiry wait) is fast by design. `n_dup=0`
+(no duplicate `task_results` rows) across every run in this task.
 
 See [failure_scenario_f3_chart.png](failure_scenario_f3_chart.png) for `tasks_queued`/`tasks_running`/
 completions-per-second across the final run, with the injection moment marked.

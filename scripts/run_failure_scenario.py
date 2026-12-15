@@ -6,6 +6,7 @@ before/after p99-queue-wait comparison.
 
 import argparse
 import csv
+import math
 import os
 import subprocess
 import statistics
@@ -19,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from loadgen.tasks import create_tasks  # noqa: E402
 from scripts.measure_duplication import _db_env  # noqa: E402
 
-X_R = 50.00  # Task 11, results/worker_throughput_4.csv
+X_R = 63.07  # Task 11, results/worker_throughput_4.csv
 
 
 def _psql(sql: str) -> str:
@@ -122,16 +123,19 @@ def main() -> None:
 
     # Tasks never yet claimed (attempts == 0, still sitting in the backlog) would dilute the
     # attempts/failed shares meaninglessly -- restrict both to tasks that were actually attempted.
-    attempted_rows = [r for r in rows if r["attempts"] > 0]
+    # Poisoned (seed=0) tasks are excluded too: they always reach attempts=3/failed by design, which
+    # is a separate, deliberate signal (see poison_detail) -- mixing them in would make this share
+    # incomparable to f=0.15/f^3, which describe the FAIL_RATE crash path on ordinary tasks only.
+    attempted_rows = [r for r in other_rows if r["attempts"] > 0]
     n_total = len(attempted_rows)
     n_attempts_gt1 = sum(1 for r in attempted_rows if r["attempts"] > 1)
     n_failed = sum(1 for r in attempted_rows if r["status"] == "failed")
     attempts_gt1_share = n_attempts_gt1 / n_total if n_total else float("nan")
     failed_share = n_failed / n_total if n_total else float("nan")
-    n_backlog = len(rows) - n_total
+    n_backlog = len(other_rows) - n_total
 
     other_wq = sorted((r["started_at"] - r["created_at"]).total_seconds() for r in other_rows if r["started_at"])
-    p99_idx = max(0, int(len(other_wq) * 0.99) - 1)
+    p99_idx = min(len(other_wq) - 1, max(0, math.ceil(len(other_wq) * 0.99) - 1))
     p99_wq = other_wq[p99_idx] if other_wq else float("nan")
 
     n_dup = int(_psql(

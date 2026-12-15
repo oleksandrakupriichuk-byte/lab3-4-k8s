@@ -46,7 +46,7 @@ spec:
             - name: WEB_BASE_URL
               value: http://web:8000
             - name: TERMINATION_GRACE_PERIOD_S
-              value: "30"
+              value: "20"
             - name: LEASE_SECONDS
               valueFrom:
                 configMapKeyRef:

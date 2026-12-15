@@ -9,15 +9,18 @@ issued 5s into the run (old pods: `worker-6cfc8558c4-{6qjwx,dz5sf,hrt2k,swcqp}`)
 task was claimed it always ran to completion, with no notion of `terminationGracePeriodSeconds` at all.
 The spec requires the worker to give the task back to the queue and exit once that period elapses,
 rather than risk Kubernetes SIGKILLing it mid-task. Fixed: `WorkerConfig.termination_grace_period_s`
-(env `TERMINATION_GRACE_PERIOD_S`, wired to `30` in `k8s/worker-deployment.yaml` to match the pod's own
-`terminationGracePeriodSeconds`), plus `_process_with_grace_timeout` in `worker/loop.py`, which races the
-in-flight task against `shutdown_event`, and once shutdown fires, gives it up to
-`termination_grace_period_s` more before explicitly requeuing
-(`UPDATE tasks SET status='queued' WHERE id=$1 AND token=$2`) and returning. Covered by
+(env `TERMINATION_GRACE_PERIOD_S`, wired to `20` in `k8s/worker-deployment.yaml` — deliberately *below*
+the pod's own `terminationGracePeriodSeconds: 30`, not equal to it: the in-process timer starts only
+once `shutdown_event` fires just after SIGTERM, and the requeue still has to open a fresh DB connection
+and run an UPDATE, so a value equal to the pod's own grace period would race the kubelet's SIGKILL and
+could lose), plus `_process_with_grace_timeout` in `worker/loop.py`, which races the in-flight task
+against `shutdown_event`, and once shutdown fires, gives it up to `termination_grace_period_s` more
+before explicitly requeuing (`UPDATE tasks SET status='queued' WHERE id=$1 AND token=$2`) and returning.
+Covered by
 `tests/test_worker_shutdown.py::test_sigterm_requeues_an_in_flight_task_that_outlasts_the_grace_period`
 (RED→GREEN against a real Postgres + a slowed fake web server).
 
-At this variant's `S=256`, a task takes ~40ms end-to-end — far below the 30s grace period — so this
+At this variant's `S=256`, a task takes ~40ms end-to-end — far below the grace period — so this
 path isn't naturally exercised by a live run at realistic load; it's verified by the unit test above
 instead (the same reasoning as Task 6's own shutdown test, which needed an artificial fetch delay for
 the same reason).

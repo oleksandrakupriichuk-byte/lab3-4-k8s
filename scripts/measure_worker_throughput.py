@@ -126,7 +126,9 @@ def main() -> None:
         check=False, capture_output=True,
     )
 
-    task_ids = create_tasks(args.web_base_url, record_ids, rate=400.0, duration_s=1.0, num_connections=16)
+    task_ids = create_tasks(
+        args.web_base_url, record_ids, rate=400.0, duration_s=args.count / 400.0, num_connections=16
+    )
     assert len(task_ids) == args.count, f"expected {args.count} tasks created, got {len(task_ids)}"
 
     subprocess.run(["kubectl", "scale", f"--replicas={args.workers}", "deployment/worker"], check=True)

@@ -50,16 +50,31 @@ async def list_tasks(
 
 
 async def reap_expired_leases(db: AsyncSession) -> int:
-    """Returns a 'running' task whose lease_until has passed back to
-    'queued' -- the worker that held it has vanished (crashed, SIGSTOPped,
-    or killed) without releasing it itself. The cutoff is computed here in
-    Python rather than via a SQL now() so this runs identically against
-    SQLite in tests and Postgres in production."""
-    stmt = (
+    """A 'running' task whose lease_until has passed is reaped -- the worker
+    that held it has vanished (crashed, SIGSTOPped, or killed) without
+    releasing it itself. A task that already hit max_attempts goes to
+    'failed' (mirroring worker/lease.py's own release_task); any other task
+    is requeued with its fencing token bumped, so a worker that resumes
+    after its lease expired finds every later command of its own rejected
+    as stale. The cutoff is computed here in Python rather than via a SQL
+    now() so this runs identically against SQLite in tests and Postgres in
+    production."""
+    now = datetime.now(timezone.utc)
+    expired = Task.status == "running", Task.lease_until < now
+
+    fail_stmt = (
         update(Task)
-        .where(Task.status == "running", Task.lease_until < datetime.now(timezone.utc))
-        .values(status="queued", worker_id=None)
+        .where(*expired, Task.attempts >= Task.max_attempts)
+        .values(status="failed", worker_id=None, finished_at=now)
     )
-    result = await db.execute(stmt)
+    failed = (await db.execute(fail_stmt)).rowcount
+
+    requeue_stmt = (
+        update(Task)
+        .where(*expired, Task.attempts < Task.max_attempts)
+        .values(status="queued", worker_id=None, token=Task.token + 1)
+    )
+    requeued = (await db.execute(requeue_stmt)).rowcount
+
     await db.commit()
-    return result.rowcount
+    return failed + requeued
