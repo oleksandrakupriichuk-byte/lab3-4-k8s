@@ -15,6 +15,14 @@ prometheus:
       selector:
         matchLabels:
           app: web
+    - name: worker
+      podMetricsEndpoints:
+        - port: metrics
+          path: /metrics
+          interval: 5s
+      selector:
+        matchLabels:
+          app: worker
 
 kubeStateMetrics:
   enabled: true

@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: worker
+          image: emergency-calls-worker:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9100
+          resources:
+            requests:
+              cpu: 250m
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: DATABASE_URL
+              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db-0.db.default.svc.cluster.local:5432/$(POSTGRES_DB)
+            - name: WEB_BASE_URL
+              value: http://web:8000
+            - name: LEASE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: worker-config
+                  key: LEASE_SECONDS
+            - name: POLL_INTERVAL_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: worker-config
+                  key: POLL_INTERVAL_MS
+            - name: Q_LO
+              valueFrom:
+                configMapKeyRef:
+                  name: worker-config
+                  key: Q_LO
+            - name: Q_HI
+              valueFrom:
+                configMapKeyRef:
+                  name: worker-config
+                  key: Q_HI
+            - name: FAIL_RATE
+              value: "0"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name

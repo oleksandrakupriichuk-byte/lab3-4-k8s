@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -15,6 +16,15 @@ class _FakeWebHandler(BaseHTTPRequestHandler):
             time.sleep(self.response_delay_s)
         body = json.dumps({"id": self.path.rsplit("/", 1)[-1], "call_number": "C-0001"}).encode()
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        # Mimics POST /{resource}/{id}/tasks -> 202 + a freshly minted task id.
+        body = json.dumps({"id": str(uuid.uuid4()), "status": "queued"}).encode()
+        self.send_response(202)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
