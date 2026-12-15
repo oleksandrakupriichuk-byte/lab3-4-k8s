@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -47,3 +47,19 @@ async def list_tasks(
     total = (await db.execute(count_stmt)).scalar_one()
     rows = (await db.execute(stmt.limit(limit).offset(offset))).scalars().all()
     return list(rows), total
+
+
+async def reap_expired_leases(db: AsyncSession) -> int:
+    """Returns a 'running' task whose lease_until has passed back to
+    'queued' -- the worker that held it has vanished (crashed, SIGSTOPped,
+    or killed) without releasing it itself. The cutoff is computed here in
+    Python rather than via a SQL now() so this runs identically against
+    SQLite in tests and Postgres in production."""
+    stmt = (
+        update(Task)
+        .where(Task.status == "running", Task.lease_until < datetime.now(timezone.utc))
+        .values(status="queued", worker_id=None)
+    )
+    result = await db.execute(stmt)
+    await db.commit()
+    return result.rowcount

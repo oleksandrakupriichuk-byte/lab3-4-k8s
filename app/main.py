@@ -12,6 +12,7 @@ from app.errors import ApiError
 from app.metrics import setup_metrics, update_task_gauges
 from app.routers.emergency_calls import router
 from app.routers.tasks import router as tasks_router
+from app.task_crud import reap_expired_leases
 
 app = FastAPI(title="Emergency Calls Service")
 app.include_router(router)
@@ -27,6 +28,7 @@ async def _update_task_gauges_loop() -> None:
         try:
             async with SessionLocal() as session:
                 await update_task_gauges(session)
+                await reap_expired_leases(session)
         except Exception:
             pass
 
