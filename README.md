@@ -357,6 +357,150 @@ outright than to simply get slower.
 
 ---
 
+## Stage 14 — Lab 4: task queue schema, endpoints, synthetic slice processing
+
+Variant 13: `q_lo/q_hi=0.02/0.98`, `T_poll=100ms`, `L(lease)=10s`, scenario Ф3, requirement Д2,
+`R=4` (from Lab 3), `S=256`.
+
+A new `tasks`/`task_results` pair of tables (`app/models.py`) backs a worker pool that claims and
+processes synthetic image-slice jobs. `POST /emergency-calls/{id}/tasks` (202, service-generated
+`seed`), `GET /tasks/{id}` (state + result), `GET /tasks` (status filter + pagination) round out the
+web side; `/metrics` gained `tasks_queued`/`tasks_running` gauges, refreshed every 5s.
+
+`worker/slice_processing.py` implements the LCG slice generator and the histogram-stretch step
+(pure Python loops, no NumPy, per the spec) exactly as specified, plus a deliberate hook: `seed=0`
+raises `PoisonSeedError` during generation — the variant's Ф3 failure scenario needs a
+reproducible-on-demand poison condition, which isn't a natural property of the algorithm itself.
+
+## Stage 15 — Naive claim duplication, then the SKIP LOCKED fix
+
+Naive claim (separate `SELECT`+`UPDATE`, no transaction/lock) vs. atomic `SELECT...FOR UPDATE SKIP
+LOCKED` in one `UPDATE`, R=4 workers, 300 tasks at 100 req/s then 1ms poll:
+
+| claim mode | `T_poll` | D (duplication rate) |
+|---|---|---|
+| naive | 100ms | 0.0433 |
+| naive | 1ms | 0.0200 |
+| `SKIP LOCKED` | 1ms | 0.0000 |
+| `FOR UPDATE` (no `SKIP LOCKED`) | 1ms | 0.0000, p99 claim 5.0ms |
+
+(`results/duplication_comparison.md`.) Naive claim's duplication measurement needed the
+`task_results` primary key temporarily replaced with a plain index, per the spec's own Крок 3 — a
+real `PRIMARY KEY` would silently mask the race via `ON CONFLICT DO NOTHING`. Counter-intuitively, D
+is *lower* at the faster 1ms poll — workers rarely idle in lockstep at 1ms, while the shared 100ms
+cadence causes bursts of simultaneous wake-ups that are more likely to race on the same row.
+Measuring real lock-wait rows (`pg_locks.granted = false`) under plain `FOR UPDATE` returned 0 —
+honestly attributed to a measurement-resolution limit (the lock is held only ~5ms, comparable to
+the `kubectl exec` polling round trip itself), with the p99 claim-time increase used as the more
+reliable signal of contention instead.
+
+## Stage 16 — Lease, heartbeat, fencing token — live SIGSTOP verification
+
+A worker holding a claimed task was frozen with `SIGSTOP` for `2·L=20s`, then resumed
+(`results/lease_fencing_verification.md`). Found a real bug first: `kill -STOP 1` against a bare
+`python -m worker.main` CMD is a no-op — Linux never delivers a stop-default signal to a PID
+namespace's PID 1 unless it has an explicit handler, and `SIGSTOP` can never have one. Fixed
+permanently by running the worker under `tini` (`worker/Dockerfile`), so it runs as a normal child
+process with ordinary signal semantics.
+
+With that fixed: the frozen pod's lease expired, the 5-second reaper requeued the task, a second
+worker claimed it at a bumped fencing token and finished it, and the resumed (previously frozen)
+worker's own late, stale-token store attempt was rejected and logged
+(`store ... updated 0 rows (stale token 1), result discarded`) — `task_results` has exactly one row
+for the task. Also found and fixed, mid-investigation: Task 5's own ledger had promised an
+expired-lease reaper that the actual diff never added (`grep` for it came back empty) — added
+`app/task_crud.py:reap_expired_leases`, wired into the existing 5s gauge-refresh loop.
+
+## Stage 17 — Worker deployment, `t_io`/`t_cpu`
+
+`deployment/worker` (no `replicas:` field, scaled imperatively; `requests.cpu: 250m,
+limits.cpu: 500m, limits.memory: 512Mi, terminationGracePeriodSeconds: 30`), `WORKER_ID` via
+Downward API, `worker-config` ConfigMap for `LEASE_SECONDS`/`POLL_INTERVAL_MS`/`Q_LO`/`Q_HI`.
+20 tasks on one replica (`results/worker_t_io_t_cpu.md`): `t_io = claim+fetch+store ≈ 19.4ms`,
+`t_cpu = process ≈ 22.1ms`.
+
+## Stage 18 — Throughput X(W) at W=1,2,R and the USL fit
+
+400 pre-loaded tasks, workers scaled to W, X(W) = mean completions/s over the last 30s before the
+queue empties (`results/worker_throughput.md`):
+
+| W | X(W) | stddev | p99 claim | db CPU (cores) |
+|---|---|---|---|---|
+| 1 | 16.67 | 2.23 | 5.0ms | 0.052 |
+| 2 | 30.77 | 5.38 | 50.0ms | 0.038 |
+| 4 | 50.00 | 23.04 | 25.0ms | 0.050 |
+
+`X(1)=16.67` vs. the naive `1/(t_io+t_cpu+T_poll/2)=10.92` — the naive formula's `T_poll/2` term
+models waiting for a *newly arriving* task in an empty queue, but this measurement keeps the queue
+continuously backlogged, so a worker loops straight back into another already-queued task with no
+polling delay at all. USL fit (`analysis.scalability.fit_usl`, λ=X(1)): `σ=0.0556, κ=0.0139,
+W*≈8.2` — `C(2)=1.85, C(4)=3.00`, close to linear over this range, `W*` well beyond `R=4`.
+
+## Stage 19 — Little's Law
+
+R=4 workers, `results/littles_law.md`:
+
+| run | λ (tasks/s) | W_q | L_q measured | L_q = λ·W_q | discrepancy |
+|---|---|---|---|---|---|
+| 0.7·X(R)=35, steady state | 35.01 | 0.019s | 0.64 | 0.65 | **2.0%** |
+| 1.3·X(R)=65, overloaded | 64.96 | 8.604s | 518.88 | 558.92 | 7.7% |
+
+The overload run's final queue length (1122) and its last-100-tasks `W_q` (`nan` — none of them had
+even been started yet) are the expected growing-queue signature the spec's own "not steady state"
+case asks for, not a bug.
+
+## Stage 20 — Graceful SIGTERM (live `kubectl rollout restart`)
+
+`results/worker_graceful_shutdown.md`. Found a real gap while verifying this live:
+`worker/loop.py`'s main loop only ever checked for shutdown before claiming a *new* task — once a
+task was claimed it always ran to completion, with no notion of `terminationGracePeriodSeconds` at
+all, though the spec requires giving the task back to the queue and exiting once that period
+elapses. Fixed (`WorkerConfig.termination_grace_period_s`, wired to `30` to match the pod's own
+grace period) and TDD'd against a real Postgres + a slowed fake web server. At this variant's
+`S=256`, a task finishes in ~40ms — far under 30s — so the live rollout-restart run itself only
+exercises the "finishes in time" path: all 4 old pods exited 0, 2100 tasks created during the
+restart all finished `done`, 0 with `attempts>1`, 0 with duplicate result rows, and both the old and
+new pod generations show up as the `worker_id` behind completed tasks — a clean handoff.
+
+## Stage 21 — Failure scenario Ф3 (`FAIL_RATE=0.15` + poisoned `seed=0` tasks)
+
+`results/failure_scenario_f3.md`. The spec's literal `0.7·X(R)=35 tasks/s` is not sustainable once
+`FAIL_RATE=0.15` is live: a first attempt at that rate put all 4 worker pods into
+`CrashLoopBackOff` (`os._exit(1)` roughly every ~6-7 claims, and Kubernetes' exponential restart
+backoff dominates — a worker spends far more time waiting to be allowed to restart than it ever
+spends processing), measuring `X≈0.28-0.35 tasks/s` against the no-failure `X(4)=50.00` — **~140x**
+lower, driven by backoff wait time rather than the raw retry-count overhead the spec's own
+comparison targets. That collapse is itself the headline finding for "X in this run vs. X(R)
+without failures." The poisoned-task and others'-p99 sub-measurements needed a sustainable rate
+(1 task/s) to be meaningful at all:
+
+| | baseline | Ф3 (10 poisoned, injected mid-run) |
+|---|---|---|
+| attempts>1 share (vs f=0.15) | 0.225 | 0.220 |
+| container restarts | 7 | 1 |
+| X, tasks/s | 0.80 | 0.73 |
+| p99 queue wait, others | 14.675s | 0.079s |
+
+All 10 poisoned tasks reached `failed` at `attempts=3`, each within ~0.1-0.25s (the poison path is
+an in-process exception + immediate release, never touching the `FAIL_RATE` crash check at all, so
+it doesn't affect container restarts). At this sample size, restart count itself dominates the
+others'-p99 variance more than the poisoned tasks do. Found and fixed mid-measurement:
+`worker/lease.py`'s `release_task` never set `finished_at` on the `failed` path, so "duration from
+creation to failed" was unmeasurable — fixed, TDD'd.
+
+## Stage 22 — Additional requirement Д2 (`run_after`)
+
+`results/run_after_d2.md`. `claim_atomic`'s `run_after` deferral clause (Task 4) was already
+unit-verified; this is the live timing confirmation. Found two real gaps: the endpoint never
+actually accepted a caller-supplied `run_after` (only the column existed) — added
+`TaskCreateRequest` and wired it through, TDD'd; and the live cluster's `web` image had never been
+rebuilt after that change (only the `worker` image had been rebuilt several times this session),
+which silently stored every `run_after` as `NULL` until caught directly in Postgres and fixed.
+100 tasks with `run_after` 10-60s out: **p50=0.024s, p99=0.084s** (both well under `T_poll=100ms`,
+as expected for a deferred task picked up on the next poll after it becomes eligible).
+
+---
+
 ## Rejected approaches (Lab 3)
 
 1. **`kubectl port-forward` to reach the cluster from the host**, instead of kind's
@@ -439,3 +583,41 @@ Every number in this report comes from a command that actually ran against the l
 and its Prometheus — not an estimate — including the re-runs above. The permission classifier
 that blocks destructive-looking Bash retries (Rejected approaches, item 4) was a genuine, useful
 guardrail during this session, not a false positive worth working around.
+
+## Rejected approaches (Lab 4)
+
+1. **Running the literal spec intensity (`0.7·X(R)=35 tasks/s`) for the FAIL_RATE=0.15 scenario**
+   — tried first, and rejected after it put all 4 worker pods into `CrashLoopBackOff` and left a
+   10,000+ task backlog that never drained within any reasonable wait. Replaced with a much lower,
+   sustainable rate (1 task/s) for the poisoned-task and others'-p99 sub-measurements, while
+   keeping and reporting the full-intensity run's own severe collapse as the headline X-vs-X(R)
+   finding (Stage 21) rather than discarding it.
+2. **Raising `SLICE_SIZE` to 4096 to slow processing for the live SIGSTOP verification** (Stage
+   16) — `generate_slice`'s cost is `size*size`, not `size`, so this meant generating
+   16.7 million values per task, not ~4096; both worker pods were OOMKilled. Replaced with a
+   smaller `SLICE_SIZE=2048` plus a temporarily raised memory limit (2Gi), both reverted to the
+   variant's values immediately after the one experiment that needed them.
+3. **Treating `kill -STOP 1`'s apparent no-op as a flaky environment issue** and retrying the same
+   command — instead traced it to a real, permanent Linux/container behavior (PID 1 of a
+   namespace never receives a stop-default signal without an explicit handler) and fixed the
+   image itself (`tini` as PID 1) rather than working around the symptom.
+4. **Assuming a worker-image rebuild also covers the web service** — several fixes this lab
+   touched `worker/` code and were verified after rebuilding only the `worker` image; the Д2
+   endpoint change touched `app/` instead, and the first live attempt at it silently stored
+   `run_after` as `NULL` for all 100 tasks because the `web` image hadn't been rebuilt. Caught by
+   checking the actual column value in Postgres rather than trusting the 202 response, and fixed
+   by rebuilding/redeploying `web` too.
+
+## Use of generative models (Lab 4)
+
+The task-queue schema and endpoints, worker process and its Docker image, all `scripts/`
+measurement/analysis tooling, and this report section were written with Claude (Claude Code),
+executing an implementation plan written and self-reviewed against the assignment text, with every
+live-cluster measurement run directly against the kind cluster and its Prometheus — no estimated
+numbers. Three real implementation gaps were found and TDD'd mid-execution, not just reported:
+a promised-but-missing expired-lease reaper (Stage 16), a missing termination-grace-period requeue
+path (Stage 20), and a `release_task` path that never set `finished_at` on `failed` (Stage 21) —
+each has a RED→GREEN test against a real Postgres instance, not a mock. The SIGSTOP/PID-1 signal
+bug (Stage 16) and the FAIL_RATE/CrashLoopBackOff interaction (Stage 21) were found only by running
+the real experiment against the real cluster, consistent with Lab 3's own lesson that this class of
+concurrency/infrastructure bug does not surface from a mocked test.
