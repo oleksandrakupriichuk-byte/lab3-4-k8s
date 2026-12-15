@@ -1,0 +1,2 @@
+inject_poison,n_total,n_attempts_gt1,attempts_gt1_share,n_failed,failed_share,n_dup_results,x_run,p99_wq_others_s,restarts_delta,n_poison,n_backlog,poison_detail
+True,50,11,0.22,10,0.2,0,0.7327938478710468,0.078916,1,10,0,failed/att=3/dur=0.094227;failed/att=3/dur=0.097922;failed/att=3/dur=0.145104;failed/att=3/dur=0.162559;failed/att=3/dur=0.163882;failed/att=3/dur=0.181541;failed/att=3/dur=0.192951;failed/att=3/dur=0.193736;failed/att=3/dur=0.24086;failed/att=3/dur=0.250171

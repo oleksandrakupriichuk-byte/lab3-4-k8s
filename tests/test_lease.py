@@ -69,3 +69,24 @@ def test_release_task_fails_at_max_attempts(real_postgres):
         lambda conn: release_task(conn, task["id"], token=1, attempts=3, max_attempts=3),
     )
     assert get_task_status(real_postgres, task["id"]) == "failed"
+
+
+@requires_docker
+def test_release_task_sets_finished_at_when_it_fails(real_postgres):
+    import asyncpg
+
+    task = insert_and_claim_one_task(real_postgres, token=1, attempts=3)
+
+    _run_with_conn(
+        real_postgres,
+        lambda conn: release_task(conn, task["id"], token=1, attempts=3, max_attempts=3),
+    )
+
+    async def _finished_at():
+        conn = await asyncpg.connect(real_postgres)
+        try:
+            return await conn.fetchval("SELECT finished_at FROM tasks WHERE id = $1", task["id"])
+        finally:
+            await conn.close()
+
+    assert asyncio.run(_finished_at()) is not None

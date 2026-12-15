@@ -21,7 +21,8 @@ async def release_task(
         )
     else:
         tag = await conn.execute(
-            "UPDATE tasks SET status = 'failed', worker_id = NULL WHERE id = $1 AND token = $2",
+            "UPDATE tasks SET status = 'failed', worker_id = NULL, finished_at = now() "
+            "WHERE id = $1 AND token = $2",
             task_id, token,
         )
     return tag == "UPDATE 1"
