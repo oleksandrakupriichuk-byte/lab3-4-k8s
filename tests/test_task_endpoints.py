@@ -18,6 +18,16 @@ def test_post_tasks_returns_202_with_task_body(client):
     assert body["record_id"] == call_id
 
 
+def test_post_tasks_accepts_an_optional_run_after(client):
+    from datetime import datetime, timedelta, timezone
+
+    call_id = create_a_call(client)
+    future = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    resp = client.post(f"/emergency-calls/{call_id}/tasks", json={"run_after": future})
+    assert resp.status_code == 202
+    assert resp.json()["run_after"] is not None
+
+
 def test_post_tasks_404_when_record_missing(client):
     resp = client.post(f"/emergency-calls/{uuid.uuid4()}/tasks")
     assert resp.status_code == 404

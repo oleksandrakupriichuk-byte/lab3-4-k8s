@@ -8,18 +8,22 @@ from app import crud, task_crud
 from app.config import get_settings
 from app.db import get_db
 from app.errors import ApiError
-from app.schemas import TaskList, TaskOut
+from app.schemas import TaskCreateRequest, TaskList, TaskOut
 
 router = APIRouter()
 
 
 @router.post("/emergency-calls/{call_id}/tasks", response_model=TaskOut, status_code=202)
-async def create_task(call_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> TaskOut:
+async def create_task(
+    call_id: uuid.UUID,
+    body: TaskCreateRequest = TaskCreateRequest(),
+    db: AsyncSession = Depends(get_db),
+) -> TaskOut:
     call = await crud.get_call(db, call_id)
     if call is None:
         raise ApiError(404, "emergency call not found")
     seed = random.randint(0, 2**31 - 1)
-    task = await task_crud.create_task(db, record_id=call.id, seed=seed)
+    task = await task_crud.create_task(db, record_id=call.id, seed=seed, run_after=body.run_after)
     return TaskOut.model_validate(task)
 
 

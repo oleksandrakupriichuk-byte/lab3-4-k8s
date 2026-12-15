@@ -59,6 +59,10 @@ class TaskResultOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class TaskCreateRequest(BaseModel):
+    run_after: datetime | None = None
+
+
 class TaskOut(BaseModel):
     id: UUID
     record_id: UUID
