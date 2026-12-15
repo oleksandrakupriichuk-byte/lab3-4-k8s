@@ -28,6 +28,10 @@ async def _heartbeat_loop(database_url: str, task_id, token: int, lease_seconds:
         while True:
             await asyncio.sleep(lease_seconds / 3)
             if not await heartbeat(conn, task_id, token, lease_seconds):
+                logger.warning(
+                    "heartbeat for task %s updated 0 rows (stale token %s), stopping heartbeat",
+                    task_id, token,
+                )
                 return
     finally:
         await conn.close()
@@ -104,6 +108,11 @@ async def _process_one_claimed_task(conn: asyncpg.Connection, cfg: WorkerConfig,
                 conn, row["id"], row["token"], cfg.worker_id, result
             )
             worker_task_duration_seconds.labels(step="store").observe(time.perf_counter() - store_start)
+            if not completed:
+                logger.warning(
+                    "store for task %s updated 0 rows (stale token %s), result discarded",
+                    row["id"], row["token"],
+                )
             worker_tasks_total.labels(result="done" if completed else "lost").inc()
     finally:
         worker_tasks_in_flight.dec()
