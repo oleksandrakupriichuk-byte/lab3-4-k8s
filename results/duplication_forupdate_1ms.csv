@@ -1,0 +1,2 @@
+claim_mode,poll_ms,n,n_dup,D
+atomic_forupdate,1.0,300,0,0.0
