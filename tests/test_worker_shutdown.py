@@ -69,3 +69,36 @@ def test_sigterm_stops_new_claims_but_finishes_in_flight_task(real_postgres, fak
         assert await _status(real_postgres, task_b) == "queued"
 
     asyncio.run(_run())
+
+
+@requires_docker
+def test_sigterm_requeues_an_in_flight_task_that_outlasts_the_grace_period(
+    real_postgres, fake_web_server
+):
+    async def _run():
+        [task_a] = await _insert_queued(real_postgres, n=1, seed=42)
+        set_fake_web_server_delay(2.0)
+
+        cfg = WorkerConfig(
+            database_url=real_postgres,
+            web_base_url=fake_web_server,
+            lease_seconds=10.0,
+            poll_interval_ms=20.0,
+            worker_id="w-test",
+            q_lo=0.02,
+            q_hi=0.98,
+            termination_grace_period_s=0.2,
+        )
+        shutdown_event = asyncio.Event()
+        worker_task = asyncio.create_task(run_worker(cfg, shutdown_event))
+
+        await asyncio.sleep(0.1)
+        shutdown_event.set()
+
+        # The grace period (0.2s) is far shorter than the fetch delay (2.0s);
+        # run_worker must give up and return well before the fetch finishes.
+        await asyncio.wait_for(worker_task, timeout=1.0)
+
+        assert await _status(real_postgres, task_a) == "queued"
+
+    asyncio.run(_run())

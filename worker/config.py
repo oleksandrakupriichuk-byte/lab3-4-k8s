@@ -17,6 +17,7 @@ class WorkerConfig(BaseSettings):
     slice_size: int = 256
     claim_mode: str = "atomic"
     skip_locked: bool = True
+    termination_grace_period_s: float = 30.0
 
 
 @lru_cache

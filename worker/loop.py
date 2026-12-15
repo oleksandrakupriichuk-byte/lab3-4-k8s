@@ -123,6 +123,50 @@ async def _process_one_claimed_task(conn: asyncpg.Connection, cfg: WorkerConfig,
             pass
 
 
+async def _requeue_for_shutdown(database_url: str, task_id, token: int) -> None:
+    conn = await asyncpg.connect(database_url)
+    try:
+        await conn.execute(
+            "UPDATE tasks SET status = 'queued' WHERE id = $1 AND token = $2", task_id, token
+        )
+    finally:
+        await conn.close()
+
+
+async def _process_with_grace_timeout(
+    conn: asyncpg.Connection, cfg: WorkerConfig, row: dict, shutdown_event: asyncio.Event
+) -> None:
+    process_task = asyncio.create_task(_process_one_claimed_task(conn, cfg, row))
+    if shutdown_event.is_set():
+        await process_task
+        return
+
+    shutdown_waiter = asyncio.create_task(shutdown_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {process_task, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if process_task in done:
+            return
+    finally:
+        if not shutdown_waiter.done():
+            shutdown_waiter.cancel()
+
+    # Shutdown fired while this task was still in flight: give it up to
+    # termination_grace_period_s more (matching the pod's own grace period)
+    # before giving the task back to the queue and letting the caller exit,
+    # rather than risk the process being SIGKILLed mid-task.
+    try:
+        await asyncio.wait_for(asyncio.shield(process_task), timeout=cfg.termination_grace_period_s)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "task %s did not finish within the %.1fs termination grace period, requeuing",
+            row["id"], cfg.termination_grace_period_s,
+        )
+        await _requeue_for_shutdown(cfg.database_url, row["id"], row["token"])
+        raise
+
+
 async def run_worker(cfg: WorkerConfig, shutdown_event: asyncio.Event) -> None:
     conn = await asyncpg.connect(cfg.database_url)
     try:
@@ -131,6 +175,9 @@ async def run_worker(cfg: WorkerConfig, shutdown_event: asyncio.Event) -> None:
             if row is None:
                 await asyncio.sleep(cfg.poll_interval_ms / 1000)
                 continue
-            await _process_one_claimed_task(conn, cfg, row)
+            try:
+                await _process_with_grace_timeout(conn, cfg, row, shutdown_event)
+            except asyncio.TimeoutError:
+                return
     finally:
         await conn.close()
