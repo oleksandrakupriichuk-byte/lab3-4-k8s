@@ -45,6 +45,8 @@ spec:
               value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db-0.db.default.svc.cluster.local:5432/$(POSTGRES_DB)
             - name: WEB_BASE_URL
               value: http://web:8000
+            - name: TERMINATION_GRACE_PERIOD_S
+              value: "30"
             - name: LEASE_SECONDS
               valueFrom:
                 configMapKeyRef:
