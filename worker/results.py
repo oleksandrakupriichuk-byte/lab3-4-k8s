@@ -30,3 +30,21 @@ async def store_result_and_complete(
     except _StaleToken:
         return False
     return True
+
+
+async def store_result_naive(conn: asyncpg.Connection, task_id, worker_id: str, result: dict) -> None:
+    """Plain INSERT (no ON CONFLICT) and an unconditional status UPDATE (no
+    fencing token -- claim_naive never issues one). Used only for Task 8's
+    live duplication measurement, against a task_results table whose
+    primary key has been temporarily dropped for that measurement: without
+    the drop, a genuine naive-claim race would raise a unique-violation
+    instead of producing the duplicate row the measurement counts."""
+    await conn.execute(
+        "INSERT INTO task_results (task_id, token, worker_id, result, created_at) "
+        "VALUES ($1, 0, $2, $3::jsonb, $4)",
+        task_id, worker_id, json.dumps(result), datetime.now(timezone.utc),
+    )
+    await conn.execute(
+        "UPDATE tasks SET status = 'done', finished_at = now() WHERE id = $1",
+        task_id,
+    )

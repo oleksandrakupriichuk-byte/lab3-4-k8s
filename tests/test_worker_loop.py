@@ -11,6 +11,36 @@ from worker.config import WorkerConfig
 from worker.loop import run_worker
 
 
+def test_worker_config_claim_mode_and_skip_locked_default():
+    cfg = WorkerConfig(
+        database_url="postgresql://x",
+        web_base_url="http://x",
+        lease_seconds=10.0,
+        poll_interval_ms=100.0,
+        worker_id="w-test",
+        q_lo=0.02,
+        q_hi=0.98,
+    )
+    assert cfg.claim_mode == "atomic"
+    assert cfg.skip_locked is True
+
+
+def test_worker_config_claim_mode_and_skip_locked_overridable():
+    cfg = WorkerConfig(
+        database_url="postgresql://x",
+        web_base_url="http://x",
+        lease_seconds=10.0,
+        poll_interval_ms=100.0,
+        worker_id="w-test",
+        q_lo=0.02,
+        q_hi=0.98,
+        claim_mode="naive",
+        skip_locked=False,
+    )
+    assert cfg.claim_mode == "naive"
+    assert cfg.skip_locked is False
+
+
 async def _async_get_task_status(dsn, task_id):
     import asyncpg
 
@@ -75,6 +105,28 @@ def test_run_worker_processes_one_claimed_task_end_to_end(real_postgres, fake_we
         worker_id="w-test",
         q_lo=0.02,
         q_hi=0.98,
+    )
+
+    async def _done():
+        return await _async_get_task_status(real_postgres, task_id) == "done"
+
+    asyncio.run(_run_worker_until(cfg, _done))
+    assert get_task_status(real_postgres, task_id) == "done"
+    assert count_task_results(real_postgres, task_id) == 1
+
+
+@requires_docker
+def test_run_worker_in_naive_claim_mode_processes_one_task_end_to_end(real_postgres, fake_web_server):
+    [task_id] = _insert_n_queued_tasks(real_postgres, n=1, seed=42)
+    cfg = WorkerConfig(
+        database_url=real_postgres,
+        web_base_url=fake_web_server,
+        lease_seconds=10.0,
+        poll_interval_ms=50.0,
+        worker_id="w-test",
+        q_lo=0.02,
+        q_hi=0.98,
+        claim_mode="naive",
     )
 
     async def _done():

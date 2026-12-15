@@ -15,6 +15,8 @@ class WorkerConfig(BaseSettings):
     q_hi: float
     fail_rate: float = 0.0
     slice_size: int = 256
+    claim_mode: str = "atomic"
+    skip_locked: bool = True
 
 
 @lru_cache

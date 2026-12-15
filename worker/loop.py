@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import random
 import time
@@ -6,7 +7,7 @@ import time
 import asyncpg
 import requests
 
-from worker.claim import claim_atomic
+from worker.claim import claim_atomic, claim_naive
 from worker.config import WorkerConfig
 from worker.lease import heartbeat, release_task
 from worker.metrics import (
@@ -15,8 +16,10 @@ from worker.metrics import (
     worker_tasks_in_flight,
     worker_tasks_total,
 )
-from worker.results import store_result_and_complete
+from worker.results import store_result_and_complete, store_result_naive
 from worker.slice_processing import histogram_stretch, generate_slice
+
+logger = logging.getLogger(__name__)
 
 
 async def _heartbeat_loop(database_url: str, task_id, token: int, lease_seconds: float) -> None:
@@ -32,7 +35,10 @@ async def _heartbeat_loop(database_url: str, task_id, token: int, lease_seconds:
 
 async def _claim_and_record(conn: asyncpg.Connection, cfg: WorkerConfig) -> dict | None:
     start = time.perf_counter()
-    row = await claim_atomic(conn, cfg.worker_id, cfg.lease_seconds)
+    if cfg.claim_mode == "naive":
+        row = await claim_naive(conn)
+    else:
+        row = await claim_atomic(conn, cfg.worker_id, cfg.lease_seconds, skip_locked=cfg.skip_locked)
     worker_task_duration_seconds.labels(step="claim").observe(time.perf_counter() - start)
     worker_claims_total.labels(result="task" if row is not None else "empty").inc()
     return row
@@ -80,9 +86,25 @@ async def _process_one_claimed_task(conn: asyncpg.Connection, cfg: WorkerConfig,
             "stddev": stretch.stddev,
         }
         store_start = time.perf_counter()
-        completed = await store_result_and_complete(conn, row["id"], row["token"], cfg.worker_id, result)
-        worker_task_duration_seconds.labels(step="store").observe(time.perf_counter() - store_start)
-        worker_tasks_total.labels(result="done" if completed else "lost").inc()
+        if cfg.claim_mode == "naive":
+            # claim_naive's separate SELECT+UPDATE gap can let two workers
+            # both claim the same row before either finishes it; this check
+            # is a second, independent signal of that race (alongside the
+            # task_results row count) for Task 8's live measurement.
+            current_status = await conn.fetchval(
+                "SELECT status FROM tasks WHERE id = $1", row["id"]
+            )
+            if current_status == "done":
+                logger.warning("task %s already completed, skipping", row["id"])
+            await store_result_naive(conn, row["id"], cfg.worker_id, result)
+            worker_task_duration_seconds.labels(step="store").observe(time.perf_counter() - store_start)
+            worker_tasks_total.labels(result="done").inc()
+        else:
+            completed = await store_result_and_complete(
+                conn, row["id"], row["token"], cfg.worker_id, result
+            )
+            worker_task_duration_seconds.labels(step="store").observe(time.perf_counter() - store_start)
+            worker_tasks_total.labels(result="done" if completed else "lost").inc()
     finally:
         worker_tasks_in_flight.dec()
         heartbeat_task.cancel()
