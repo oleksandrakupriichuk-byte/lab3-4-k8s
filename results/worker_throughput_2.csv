@@ -1,0 +1,2 @@
+workers,X_W,X_W_stddev,p99_claim_s,xact_per_s,db_cpu_cores,window_seconds,n_window_samples
+2,30.76923076923077,5.38021798462945,0.05,94.99589088916409,0.03766158518251254,30.0,13
