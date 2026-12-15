@@ -1,0 +1,2 @@
+intensity_factor,rate,n_created,n_window,lambda,W_q,L_q_measured,L_q_predicted,discrepancy_pct,final_queue_len,W_q_first_100,W_q_last_100
+0.7,35.0,6300,4201,35.00833333333333,0.018639262080457034,0.64,0.6525295,1.9577343749999954,0,0.01912589,0.01619186
